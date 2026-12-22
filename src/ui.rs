@@ -3319,4 +3319,421 @@ mod tests {
         ));
         assert_eq!(app.notice, "engine unavailable");
     }
+
+    // ----- state foundation: workspace isolation and panel/board coherence -----
+
+    #[test]
+    fn board_clicks_and_panel_fields_read_the_same_session() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Click(Square::E2));
+        assert_eq!(app.selected, Some(Square::E2));
+        assert!(app.game().legal_targets(Square::E2).contains(&Square::E4));
+        let _ = app.update(Message::Click(Square::E4));
+        assert_eq!(app.selected, None);
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert_eq!(app.full_game().numbered_moves(), ["1. e4"]);
+        assert_eq!(app.current_ply(), 1);
+        assert_eq!(app.notice, "Black to move");
+        // The move belongs to the Local session; the Stockfish session is untouched.
+        assert!(app.play.stockfish.game.moves().is_empty());
+    }
+
+    #[test]
+    fn play_kinds_keep_separate_games_boards_and_orientation() {
+        let mut app = App::default();
+        // Stockfish session: White plays e4, then Stockfish starts thinking.
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert!(app.busy);
+        let _ = app.update(Message::Flip);
+        assert!(app.flipped());
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        assert_eq!(app.play.active, PlayKind::Local);
+        assert!(!app.busy);
+        assert_eq!(app.game().fen(), Game::default().fen());
+        assert!(!app.flipped());
+        // Local session gets its own game and its own orientation.
+        let _ = app.update(Message::Flip);
+        let _ = app.update(Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.game().moves(), ["d4"]);
+        assert!(app.flipped());
+        let _ = app.update(Message::PlayKind(PlayKind::Stockfish));
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert!(app.flipped());
+        assert!(app.busy, "returning to Stockfish resumes its pending reply");
+        assert_eq!(app.play.local.game.moves(), ["d4"]);
+    }
+
+    #[test]
+    fn switching_game_type_pauses_the_local_clock_without_losing_time() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::ClockPreset(ClockPreset::ThreePlusTwo));
+        let _ = app.update(Message::ClockToggle);
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.play.local.clock.running_side(), Some(Side::Black));
+        let _ = app.update(Message::PlayKind(PlayKind::Stockfish));
+        assert_eq!(app.play.local.clock.running_side(), None);
+        assert_eq!(app.play.local.game.moves(), ["e4"]);
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        assert_eq!(app.play.local.game.moves(), ["e4"]);
+        assert!(app.play.local.clock.enabled());
+        assert_eq!(app.play.local.clock.running_side(), None);
+        // Starting a new Stockfish game must not reset the hidden Local session.
+        let _ = app.update(Message::PlayKind(PlayKind::Stockfish));
+        let _ = app.update(Message::New);
+        assert!(app.play.local.clock.enabled());
+        assert_eq!(app.play.local.game.moves(), ["e4"]);
+        assert!(app.play.stockfish.game.moves().is_empty());
+    }
+
+    #[test]
+    fn play_as_only_resets_an_unstarted_game() {
+        let mut app = App::default();
+        // Selecting the current side again is never a reset.
+        let _ = app.update(Message::Player(Player::White));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.game().moves(), ["e4"]);
+        let _ = app.update(Message::Player(Player::White));
+        assert_eq!(app.game().moves(), ["e4"]);
+        // A started game refuses a side change instead of silently discarding it.
+        let _ = app.update(Message::Player(Player::Black));
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert_eq!(app.play.stockfish.player, Player::White);
+        assert!(!app.flipped());
+        assert!(app.notice.contains("new game"));
+    }
+
+    #[test]
+    fn play_as_change_before_the_first_move_starts_a_fresh_game() {
+        let mut app = App::default();
+        let _ = app.update(Message::Player(Player::Black));
+        assert_eq!(app.play.stockfish.player, Player::Black);
+        assert!(app.flipped());
+        assert!(app.game().moves().is_empty());
+        assert_eq!(app.game().fen(), Game::default().fen());
+        assert!(app.busy, "Stockfish moves first as White");
+        let old_generation = app.generation;
+        let _ = app.update(Message::Player(Player::White));
+        assert_eq!(app.play.stockfish.player, Player::White);
+        assert!(!app.flipped());
+        assert!(!app.busy);
+        assert_ne!(app.generation, old_generation);
+        assert!(app.game().moves().is_empty());
+        assert!(app.notice.contains("you play White"));
+        // The Local session is a different game and was never involved.
+        assert_eq!(app.play.local.game.moves().len(), 0);
+    }
+
+    #[test]
+    fn copy_to_analysis_is_explicit_and_confirms_before_replacing_work() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let _ = app.update(Message::Drag(Square::E7, Square::E5));
+        let _ = app.update(Message::Drag(Square::D2, Square::D4));
+        // Navigating to Analysis never copies Play state by itself.
+        let _ = app.update(Message::Navigate(Workspace::Analysis));
+        assert!(app.analysis.game.moves().is_empty());
+        assert_eq!(app.play.local.game.moves(), ["e4", "e5", "d4"]);
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        // First copy: Analysis is untouched, so it happens immediately.
+        let _ = app.update(Message::CopyToAnalysis);
+        assert_eq!(app.workspace, Workspace::Analysis);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4"]);
+        assert_eq!(app.play.local.game.moves(), ["e4", "e5", "d4"]);
+        assert!(!app.busy);
+        // Work done in Analysis is kept when visiting Play and must be confirmed over.
+        let _ = app.update(Message::Drag(Square::E5, Square::D4));
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        let _ = app.update(Message::CopyToAnalysis);
+        assert_eq!(app.workspace, Workspace::Play);
+        assert_eq!(app.confirmation, Some(Confirmation::ReplaceAnalysis));
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        let _ = app.update(Message::CancelResult);
+        assert_eq!(app.confirmation, None);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        // Like every confirmation, the pending replace prompt blocks board edits
+        // until it is answered; cancelling keeps both sessions as they were.
+        let _ = app.update(Message::CopyToAnalysis);
+        assert_eq!(app.confirmation, Some(Confirmation::ReplaceAnalysis));
+        let _ = app.update(Message::Drag(Square::E5, Square::D4));
+        assert_eq!(app.confirmation, Some(Confirmation::ReplaceAnalysis));
+        assert_eq!(app.play.local.game.moves(), ["e4", "e5", "d4"]);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        let _ = app.update(Message::CancelResult);
+        assert_eq!(app.confirmation, None);
+        let _ = app.update(Message::Drag(Square::E5, Square::D4));
+        assert_eq!(app.play.local.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        // Confirming replaces only the Analysis board.
+        let _ = app.update(Message::CopyToAnalysis);
+        assert_eq!(app.confirmation, Some(Confirmation::ReplaceAnalysis));
+        let _ = app.update(Message::ConfirmResult);
+        assert_eq!(app.workspace, Workspace::Analysis);
+        assert_eq!(app.confirmation, None);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        assert!(app.analysis.review.is_none());
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.play.local.game.moves(), ["e4", "e5", "d4", "exd4"]);
+    }
+
+    #[test]
+    fn workspace_switches_clear_transient_state_but_keep_session_state() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        app.selected = Some(Square::D2);
+        app.pending_promotion = Some((Square::A7, Square::A8));
+        app.confirmation = Some(Confirmation::Resign(Side::White));
+        app.hint = Some(Analysis {
+            best_move: "d2d4".into(),
+            score: "0.30".into(),
+            depth: 4,
+        });
+        let generation = app.generation;
+        let _ = app.update(Message::Navigate(Workspace::Analysis));
+        assert_eq!(app.selected, None);
+        assert_eq!(app.pending_promotion, None);
+        assert_eq!(app.confirmation, None);
+        assert!(app.hint.is_none());
+        assert_ne!(app.generation, generation);
+        assert_eq!(app.play.local.game.moves(), ["e4"]);
+        let _ = app.update(Message::Navigate(Workspace::History));
+        assert_eq!(app.selected, None);
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        assert_eq!(app.selected, None);
+        assert_eq!(app.pending_promotion, None);
+        assert_eq!(app.confirmation, None);
+        assert!(app.hint.is_none());
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert_eq!(app.workspace, Workspace::Play);
+    }
+
+    #[test]
+    fn pending_resign_does_not_survive_leaving_play() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let _ = app.update(Message::RequestResign);
+        assert_eq!(app.confirmation, Some(Confirmation::Resign(Side::Black)));
+        let _ = app.update(Message::Navigate(Workspace::History));
+        assert_eq!(app.confirmation, None);
+        let _ = app.update(Message::ConfirmResult);
+        assert!(!app.play.local.game.is_game_over());
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        assert_eq!(app.confirmation, None);
+        assert!(!app.game().is_game_over());
+    }
+
+    #[test]
+    fn opening_an_archived_game_does_not_clobber_play_or_history_lists() {
+        let mut app = App::default();
+        let dir = temp_dir("archived");
+        app.archive_dir = Some(dir.clone());
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let _ = app.update(Message::RequestResign);
+        let _ = app.update(Message::ConfirmResult);
+        assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
+        // A live Stockfish game is in progress when History is opened.
+        let _ = app.update(Message::PlayKind(PlayKind::Stockfish));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let live_fen = app.game().fen();
+        let _ = app.update(Message::Navigate(Workspace::History));
+        let _ = app.update(Message::OpenArchived(0));
+        assert_eq!(app.workspace, Workspace::Analysis);
+        assert_eq!(app.analysis.game.result(), "1-0");
+        assert_eq!(app.play.stockfish.game.fen(), live_fen);
+        assert!(app.play.local.game.is_game_over());
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        assert_eq!(app.game().fen(), live_fen);
+        assert_eq!(app.play.active, PlayKind::Stockfish);
+        assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resuming_a_session_replaces_only_its_own_game_type() {
+        let mut app = App::default();
+        let dir = temp_dir("resume");
+        app.session_dir = Some(dir.clone());
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let saved_local = app.play.local.game.fen();
+        let _ = app.update(Message::SaveSession);
+        let _ = app.update(Message::PlayKind(PlayKind::Stockfish));
+        let _ = app.update(Message::Drag(Square::D2, Square::D4));
+        let live_stockfish = app.play.stockfish.game.clone();
+        let _ = app.update(Message::Navigate(Workspace::History));
+        assert_eq!(app.session_entries.len(), 1);
+        let _ = app.update(Message::RequestResume(0));
+        assert_eq!(app.pending_resume, Some(0));
+        let _ = app.update(Message::ConfirmResume);
+        assert_eq!(app.workspace, Workspace::Play);
+        assert_eq!(app.play.active, PlayKind::Local);
+        assert_eq!(app.play.local.game.fen(), saved_local);
+        assert_eq!(app.play.stockfish.game.fen(), live_stockfish.fen());
+        assert_eq!(app.play.stockfish.game.moves(), ["d4"]);
+        assert!(!app.busy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn depth_belongs_to_the_workspace_and_invalidates_its_review() {
+        let mut app = App::default();
+        let _ = app.update(Message::Navigate(Workspace::Analysis));
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.report = Some(sample_report());
+        let _ = app.update(Message::Depth(14));
+        assert_eq!(app.analysis.depth, 14);
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.play.stockfish.depth, 10);
+        let _ = app.update(Message::Depth(14));
+        let _ = app.update(Message::Navigate(Workspace::Play));
+        let _ = app.update(Message::Depth(6));
+        assert_eq!(app.play.stockfish.depth, 6);
+        assert_eq!(app.analysis.depth, 14);
+        assert_eq!(app.play.local.depth, 10);
+        let _ = app.update(Message::Depth(0));
+        assert_eq!(app.play.stockfish.depth, 6);
+    }
+
+    #[test]
+    fn stale_review_results_and_mismatched_report_rows_are_rejected() {
+        let mut app = App::default();
+        let _ = app.update(Message::Navigate(Workspace::Analysis));
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.game.play_uci("e7e5").unwrap();
+        let generation = app.generation;
+        let _ = app.update(Message::Report(generation, Ok(sample_report())));
+        assert!(app.analysis.report.is_some());
+        // A line change cancels and invalidates the review that was running.
+        let stale = app.generation;
+        let _ = app.update(Message::Drag(Square::D2, Square::D4));
+        assert!(app.analysis.report.is_none());
+        let _ = app.update(Message::Report(stale, Ok(sample_report())));
+        assert!(app.analysis.report.is_none());
+        // A report row that does not fit the board is dropped instead of moving the board.
+        let mut long = sample_report();
+        for _ in 0..4 {
+            long.moves.push(sample_review("1. e4", "d2d4"));
+        }
+        app.analysis.report = Some(long);
+        let before = app.game().fen();
+        let _ = app.update(Message::ReportMove(4));
+        assert!(app.analysis.report.is_none());
+        assert!(app.analysis.review.is_none());
+        assert_eq!(app.game().fen(), before);
+        assert!(app.hint.is_none());
+        assert!(app.notice.contains("no longer matches"));
+    }
+
+    #[test]
+    fn position_hint_is_cleared_when_the_board_changes() {
+        let mut app = App::default();
+        let _ = app.update(Message::Navigate(Workspace::Analysis));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let generation = app.generation;
+        let _ = app.update(Message::Engine(
+            generation,
+            Ok(Analysis {
+                best_move: "e7e5".into(),
+                score: "0.30".into(),
+                depth: 8,
+            }),
+        ));
+        assert_eq!(app.hint.as_ref().unwrap().best_move, "e7e5");
+        // Analysis never auto-plays the engine's suggestion.
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert!(!app.busy);
+        let _ = app.update(Message::Drag(Square::E7, Square::E5));
+        assert_eq!(app.game().moves(), ["e4", "e5"]);
+        assert!(app.hint.is_none());
+    }
+
+    #[test]
+    fn opening_a_pgn_replaces_state_only_when_a_game_is_returned() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        app.play.local.flipped = true;
+        app.selected = Some(Square::D2);
+        // Cancelling the file dialog leaves the game, selection and clock untouched.
+        let _ = app.update(Message::Opened(Ok(None)));
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert_eq!(app.selected, Some(Square::D2));
+        assert!(app.flipped());
+        assert!(!app.busy);
+        let loaded = Game::from_pgn(b"1. d4 d5 2. c4 *").unwrap();
+        let _ = app.update(Message::Opened(Ok(Some(Box::new(loaded)))));
+        assert_eq!(app.workspace, Workspace::Play);
+        assert_eq!(app.game().moves(), ["d4", "d5", "c4"]);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.notice, "PGN loaded");
+        assert!(app.play.stockfish.game.moves().is_empty());
+        let _ = app.update(Message::Opened(Err("broken".into())));
+        assert!(app.notice.contains("broken"));
+        assert_eq!(app.game().moves(), ["d4", "d5", "c4"]);
+    }
+
+    #[test]
+    fn review_cursor_matches_the_board_and_move_list() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        let _ = app.update(Message::Drag(Square::E2, Square::E4));
+        let _ = app.update(Message::Drag(Square::E7, Square::E5));
+        let _ = app.update(Message::Drag(Square::G1, Square::F3));
+        assert_eq!(app.current_ply(), 3);
+        let _ = app.update(Message::Review(1));
+        assert_eq!(app.current_ply(), 1);
+        assert_eq!(app.total_plies(), 3);
+        assert_eq!(app.game().moves(), ["e4"]);
+        assert_eq!(app.full_game().moves(), ["e4", "e5", "Nf3"]);
+        assert_eq!(
+            app.full_game().numbered_moves(),
+            ["1. e4", "1... e5", "2. Nf3"]
+        );
+        assert!(app.notice.contains("Reviewing move 1 of 3"));
+        // Board edits are ignored until the cursor returns to the latest move.
+        let _ = app.update(Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.game().moves(), ["e4"]);
+        // The ">" button moves one ply forward in the full line.
+        let _ = app.update(Message::Review(
+            (app.current_ply() + 1).min(app.total_plies()),
+        ));
+        assert_eq!(app.current_ply(), 2);
+        assert_eq!(app.game().moves(), ["e4", "e5"]);
+        assert!(app.review().is_some());
+        let _ = app.update(Message::Review(app.total_plies()));
+        assert_eq!(app.current_ply(), 3);
+        assert!(app.review().is_none());
+        assert_eq!(app.game().moves(), ["e4", "e5", "Nf3"]);
+    }
+
+    #[test]
+    fn draw_claim_is_refused_while_reviewing() {
+        let mut app = App::default();
+        let _ = app.update(Message::PlayKind(PlayKind::Local));
+        for mv in [
+            "g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8",
+        ] {
+            let _ = app.update(Message::MoveTextChanged(mv.into()));
+            let _ = app.update(Message::SubmitMove);
+        }
+        assert_eq!(app.game().moves().len(), 8);
+        assert!(app.game().can_claim_repetition());
+        let _ = app.update(Message::Review(0));
+        let _ = app.update(Message::ClaimRepetition);
+        assert!(!app.game().is_game_over());
+        assert!(app.play.local.game.moves().is_empty());
+        assert!(app.notice.contains("Cannot claim a draw"));
+        let _ = app.update(Message::Review(8));
+        assert!(app.review().is_none());
+        let _ = app.update(Message::ClaimRepetition);
+        assert!(app.game().is_game_over());
+        assert_eq!(app.game().result(), "1/2-1/2");
+        assert_eq!(app.notice, "Draw claimed by threefold repetition");
+    }
 }

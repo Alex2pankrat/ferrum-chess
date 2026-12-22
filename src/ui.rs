@@ -1,10 +1,9 @@
-//! Iced MVU multi-window application and interactive board.
+//! Single-window iced application with expressive in-app screens.
 //!
-//! Every top-level destination is a real native window owned by [`App::windows`]:
-//! Play vs Stockfish, Local game, Analysis and Library (History + Settings).
-//! Each window owns its game/session state, its transient interaction state and
-//! at most one in-flight engine task. Asynchronous results are addressed to the
-//! window that started them and carry that window's generation counter.
+//! One OS window hosts four destinations — Play vs Stockfish, Local game,
+//! Analysis and Library. Each board destination owns a persistent game session;
+//! transient interaction state, the notice line and the single in-flight engine
+//! task belong to the screen currently on display and are reset on navigation.
 use crate::preferences::{BoardTheme, PieceSet, Preferences};
 use cozy_chess::{Color as Side, Piece as Role, Square};
 use ferrum_chess::{
@@ -24,10 +23,10 @@ use iced::{
         canvas::{self, Canvas, Frame, Geometry, Path, Stroke},
         checkbox, column, container, pick_list, responsive, row, scrollable, svg, text, text_input,
     },
-    window, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
+    window, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Subscription, Task,
+    Theme,
 };
 use std::{
-    collections::HashMap,
     fmt,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -36,11 +35,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+const DEPTH_OPTIONS: [u32; 7] = [4, 6, 8, 10, 12, 14, 16];
+const SYMBOL_FONT: Font = Font::with_name("Noto Sans Symbols 2");
+const SYMBOL_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansSymbols2-Regular.ttf");
+
 pub fn run() -> iced::Result {
-    iced::daemon(App::boot, App::update, App::view)
+    iced::application(App::default, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
         .theme(app_theme())
+        .font(SYMBOL_FONT_BYTES)
+        .window(window::Settings {
+            size: Size::new(1200.0, 800.0),
+            min_size: Some(Size::new(520.0, 500.0)),
+            icon: window_icon(),
+            ..window::Settings::default()
+        })
         .run()
 }
 
@@ -58,17 +68,30 @@ fn app_theme() -> Theme {
     )
 }
 
-const DEPTH_OPTIONS: [u32; 7] = [4, 6, 8, 10, 12, 14, 16];
+fn window_icon() -> Option<window::Icon> {
+    window::icon::from_rgba(
+        include_bytes!("../assets/ferrum-icon.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok()
+}
 
-/// The kind of native window; at most one window of each kind is open at a time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum WindowKind {
+/// The four destinations of the single application window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
     Stockfish,
     Local,
     Analysis,
     Library,
 }
-impl WindowKind {
+impl Screen {
+    const ALL: [Screen; 4] = [
+        Screen::Stockfish,
+        Screen::Local,
+        Screen::Analysis,
+        Screen::Library,
+    ];
     fn title(self) -> &'static str {
         match self {
             Self::Stockfish => "Play vs Stockfish",
@@ -77,19 +100,30 @@ impl WindowKind {
             Self::Library => "Library",
         }
     }
-    /// Label stored in archived game records.
-    fn label(self) -> &'static str {
+    /// Glyph from the bundled Noto Sans Symbols 2 font.
+    fn symbol(self) -> &'static str {
         match self {
-            Self::Stockfish => "Stockfish",
-            Self::Local => "Local",
-            Self::Analysis => "Analysis",
-            Self::Library => "Library",
+            Self::Stockfish => "♞",
+            Self::Local => "♟",
+            Self::Analysis => "♛",
+            Self::Library => "▤",
         }
     }
-}
-impl fmt::Display for WindowKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.title())
+    /// Restrained identity colour, used for the nav entry, hero badge, status
+    /// pill, panel frame and active tabs of this screen.
+    fn accent(self) -> Color {
+        match self {
+            Self::Stockfish => Color::from_rgb8(142, 181, 123),
+            Self::Local => Color::from_rgb8(226, 182, 98),
+            Self::Analysis => Color::from_rgb8(124, 172, 205),
+            Self::Library => Color::from_rgb8(178, 162, 208),
+        }
+    }
+    fn is_play(self) -> bool {
+        matches!(self, Self::Stockfish | Self::Local)
+    }
+    fn is_board(self) -> bool {
+        matches!(self, Self::Stockfish | Self::Local | Self::Analysis)
     }
 }
 
@@ -140,12 +174,12 @@ impl Promotion {
     }
 }
 
-/// A prompt that must be answered before the window accepts another board action.
+/// A prompt that must be answered before the board accepts another action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Resign(Side),
     AgreeDraw,
-    /// An incoming game would replace existing work in the Analysis window.
+    /// An incoming game would replace existing work in the Analysis screen.
     ReplaceAnalysis,
 }
 
@@ -162,14 +196,15 @@ enum LibraryTab {
     Settings,
 }
 
-/// An explicit copy from a Play window waiting for confirmation in Analysis.
+/// An explicit copy from a Play screen waiting for confirmation in Analysis.
 #[derive(Debug, Clone)]
 struct PendingCopy {
     game: Game,
     flipped: bool,
 }
 
-/// Per-window interaction state and the single in-flight task of a board window.
+/// Transient interaction state and the single in-flight task of the screen on
+/// display. It is cleared whenever the screen changes.
 #[derive(Debug)]
 struct BoardUi {
     selected: Option<Square>,
@@ -226,11 +261,10 @@ impl BoardUi {
     }
 }
 
-/// One Play window (Stockfish or local). `game` is the position on the board;
-/// while reviewing, `review` holds the full line and `game` is an earlier ply.
+/// Persistent game of one Play screen (Stockfish or Local). `game` is the
+/// position on the board; while reviewing, `review` holds the full line.
 #[derive(Debug)]
-struct PlayWindow {
-    kind: WindowKind,
+struct PlaySession {
     game: Game,
     review: Option<Game>,
     player: Player,
@@ -238,12 +272,10 @@ struct PlayWindow {
     depth: u32,
     clock: Clock,
     last_archived_pgn: Option<String>,
-    ui: BoardUi,
 }
-impl PlayWindow {
-    fn new(kind: WindowKind) -> Self {
+impl Default for PlaySession {
+    fn default() -> Self {
         Self {
-            kind,
             game: Game::default(),
             review: None,
             player: Player::White,
@@ -251,15 +283,10 @@ impl PlayWindow {
             depth: 10,
             clock: Clock::default(),
             last_archived_pgn: None,
-            ui: BoardUi::default(),
         }
     }
-    fn is_local(&self) -> bool {
-        self.kind == WindowKind::Local
-    }
-    fn is_stockfish(&self) -> bool {
-        self.kind == WindowKind::Stockfish
-    }
+}
+impl PlaySession {
     fn full_game(&self) -> &Game {
         self.review.as_ref().unwrap_or(&self.game)
     }
@@ -273,168 +300,18 @@ impl PlayWindow {
             && !self.game.is_game_over()
             && self.game.initial_fen() == Game::default().fen()
     }
-    fn clock_allows_move(&self) -> bool {
-        !self.is_local()
-            || !self.clock.enabled()
-            || self.clock.running_side() == Some(self.game.position.side_to_move())
-    }
-    fn sync_clock(&mut self) {
-        if !self.is_local() || self.review.is_some() || self.game.is_game_over() {
-            self.clock.pause();
-            return;
-        }
-        if let Some(side) = self.clock.sync(Instant::now()) {
-            if self.game.flag(side).is_ok() {
-                self.ui.invalidate();
-                self.ui.notice =
-                    format!("{side:?} ran out of time. Result: {}", self.game.result());
-            }
-        }
-    }
-    fn clock_after_move(&mut self, moved: Side) {
-        if self.is_local() {
-            self.clock.completed_move(moved, Instant::now());
-            if self.game.is_game_over() {
-                self.clock.pause();
-            }
-        }
-    }
-    fn search(&mut self, id: window::Id) -> Task<Message> {
-        if self.game.is_game_over() {
-            self.ui.notice = format!("Game over: {}", self.game.result());
-            return Task::none();
-        }
-        let generation = self.ui.generation;
-        let fen = self.game.initial_fen();
-        let moves = self.game.uci_moves();
-        let depth = self.depth;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.ui.busy = true;
-        self.ui.notice = "Stockfish is thinking…".into();
-        self.ui.search_cancel = Some(Arc::clone(&cancel));
-        Task::perform(
-            worker(move || engine::analyze_history_with_cancel(fen, moves, depth, cancel)),
-            move |result| {
-                Message::Window(
-                    id,
-                    WindowMessage::Engine(generation, result.and_then(std::convert::identity)),
-                )
-            },
-        )
-    }
-    fn maybe_search(&mut self, id: window::Id) -> Task<Message> {
-        if self.game.is_game_over() {
-            self.ui.notice = format!("Game over: {}", self.game.result());
-            return Task::none();
-        }
-        if self.is_stockfish()
-            && self.review.is_none()
-            && self.game.position.side_to_move() != self.player.side()
-        {
-            return self.search(id);
-        }
-        Task::none()
-    }
-    /// Move the board cursor to `ply` of the full line.
-    fn review_ply(&mut self, ply: usize) -> bool {
-        self.clock.pause();
-        let full_game = self.full_game().clone();
-        let Some(position) = full_game.at_ply(ply) else {
-            return false;
-        };
-        let total = full_game.moves().len();
-        self.ui.invalidate();
-        self.game = position;
-        self.review = (ply < total).then_some(full_game);
-        self.ui.notice = if ply < total {
-            format!("Reviewing move {ply} of {total} — return to the latest move to play")
-        } else {
-            "Latest position".into()
-        };
-        true
-    }
-    fn move_piece(&mut self, id: window::Id, from: Square, to: Square) -> Task<Message> {
-        if self.ui.busy
-            || !self.clock_allows_move()
-            || self.ui.pending_promotion.is_some()
-            || self.ui.confirmation.is_some()
-            || self.game.is_game_over()
-            || self.review.is_some()
-            || (self.is_stockfish() && self.game.position.side_to_move() != self.player.side())
-        {
-            return Task::none();
-        }
-        let promotes = self.game.position.piece_on(from) == Some(Role::Pawn)
-            && (to.to_string().ends_with('8') || to.to_string().ends_with('1'))
-            && self.game.legal_targets(from).contains(&to);
-        if promotes {
-            self.ui.pending_promotion = Some((from, to));
-            self.ui.notice = "Choose a piece for your pawn".into();
-            return Task::none();
-        }
-        self.finish_move(id, from, to, Role::Queen)
-    }
-    fn finish_move(
-        &mut self,
-        id: window::Id,
-        from: Square,
-        to: Square,
-        promotion: Role,
-    ) -> Task<Message> {
-        let was_over = self.game.is_game_over();
-        self.sync_clock();
-        if !was_over && self.game.is_game_over() {
-            // The clock flagged during sync_clock, which already reported the result.
-            return Task::none();
-        }
-        if self.game.is_game_over() || !self.clock_allows_move() {
-            self.ui.notice = "Start the clock before moving".into();
-            return Task::none();
-        }
-        let moved = self.game.position.side_to_move();
-        match self.game.play(from, to, promotion) {
-            Ok(()) => {
-                self.clock_after_move(moved);
-                self.review = None;
-                self.ui.invalidate();
-                self.ui.notice = format!("{:?} to move", self.game.position.side_to_move());
-                self.maybe_search(id)
-            }
-            Err(_) => {
-                self.ui.selected = (self.game.position.color_on(to)
-                    == Some(self.game.position.side_to_move()))
-                .then_some(to);
-                Task::none()
-            }
-        }
-    }
-    /// Replace this window's game with a resumed session and restart the engine if needed.
-    fn load_session(&mut self, session: Session, id: window::Id) -> Task<Message> {
-        self.ui.invalidate();
-        self.game = session.game;
-        self.review = None;
-        self.player = Player::from_side(session.player);
-        self.flipped = session.flipped;
-        self.depth = session.depth;
-        self.clock = Clock::default();
-        self.last_archived_pgn = None;
-        self.ui.notice = "Session restored; clock is off".into();
-        self.maybe_search(id)
-    }
 }
 
-/// The Analysis window owns its line, cursor, engine depth, game review and hints.
+/// Persistent game of the Analysis screen.
 #[derive(Debug)]
-struct AnalysisWindow {
+struct AnalysisSession {
     game: Game,
     review: Option<Game>,
     report: Option<GameReport>,
     flipped: bool,
     depth: u32,
-    pending_replace: Option<PendingCopy>,
-    ui: BoardUi,
 }
-impl Default for AnalysisWindow {
+impl Default for AnalysisSession {
     fn default() -> Self {
         Self {
             game: Game::default(),
@@ -442,14 +319,15 @@ impl Default for AnalysisWindow {
             report: None,
             flipped: false,
             depth: 10,
-            pending_replace: None,
-            ui: BoardUi::default(),
         }
     }
 }
-impl AnalysisWindow {
+impl AnalysisSession {
     fn full_game(&self) -> &Game {
         self.review.as_ref().unwrap_or(&self.game)
+    }
+    fn is_reviewing(&self) -> bool {
+        self.review.is_some()
     }
     /// True when replacing the board would discard analysis work.
     fn has_content(&self) -> bool {
@@ -458,275 +336,14 @@ impl AnalysisWindow {
             || !self.game.moves().is_empty()
             || self.game.initial_fen() != Game::default().fen()
     }
-    fn replace_pending(&self) -> bool {
-        self.ui.confirmation == Some(Confirmation::ReplaceAnalysis)
-    }
-    fn invalidate(&mut self) {
-        self.ui.invalidate();
-        self.pending_replace = None;
-    }
-    fn search(&mut self, id: window::Id) -> Task<Message> {
-        if self.game.is_game_over() {
-            self.ui.notice = format!("Game over: {}", self.game.result());
-            return Task::none();
-        }
-        let generation = self.ui.generation;
-        let fen = self.game.initial_fen();
-        let moves = self.game.uci_moves();
-        let depth = self.depth;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.ui.busy = true;
-        self.ui.notice = "Analyzing position…".into();
-        self.ui.search_cancel = Some(Arc::clone(&cancel));
-        Task::perform(
-            worker(move || engine::analyze_history_with_cancel(fen, moves, depth, cancel)),
-            move |result| {
-                Message::Window(
-                    id,
-                    WindowMessage::Engine(generation, result.and_then(std::convert::identity)),
-                )
-            },
-        )
-    }
-    fn maybe_search(&mut self, id: window::Id) -> Task<Message> {
-        if self.game.is_game_over() {
-            self.ui.notice = format!("Game over: {}", self.game.result());
-            return Task::none();
-        }
-        self.search(id)
-    }
-    fn analyze_game(&mut self, id: window::Id) -> Task<Message> {
-        if self.ui.busy || self.ui.pending_promotion.is_some() || self.ui.confirmation.is_some() {
-            self.ui.notice =
-                "Finish the current move or wait for the engine before reviewing the game".into();
-            return Task::none();
-        }
-        let game = self.full_game().clone();
-        if game.moves().is_empty() {
-            self.ui.notice = "Play or load a game before analyzing it".into();
-            return Task::none();
-        }
-        self.invalidate();
-        self.report = None;
-        self.ui.busy = true;
-        self.ui.notice = "Analyzing every position with Stockfish…".into();
-        let generation = self.ui.generation;
-        let depth = self.depth;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(AtomicUsize::new(0));
-        self.ui.search_cancel = Some(Arc::clone(&cancel));
-        self.ui.report_progress = Some(Arc::clone(&progress));
-        Task::perform(
-            worker(move || report::analyze_game_with_cancel(&game, depth, cancel, progress)),
-            move |result| {
-                Message::Window(
-                    id,
-                    WindowMessage::Report(generation, result.and_then(std::convert::identity)),
-                )
-            },
-        )
-    }
-    /// Move the board cursor to `ply` of the full line.
-    fn review_ply(&mut self, ply: usize) -> bool {
-        let full_game = self.full_game().clone();
-        let Some(position) = full_game.at_ply(ply) else {
-            return false;
-        };
-        let total = full_game.moves().len();
-        self.invalidate();
-        self.game = position;
-        self.review = (ply < total).then_some(full_game);
-        self.ui.notice = if ply < total {
-            format!("Reviewing move {ply} of {total} — return to the latest move to play")
-        } else {
-            "Latest position".into()
-        };
-        true
-    }
-    fn move_piece(&mut self, id: window::Id, from: Square, to: Square) -> Task<Message> {
-        if self.ui.busy
-            || self.ui.pending_promotion.is_some()
-            || self.ui.confirmation.is_some()
-            || self.game.is_game_over()
-            || self.review.is_some()
-        {
-            return Task::none();
-        }
-        let promotes = self.game.position.piece_on(from) == Some(Role::Pawn)
-            && (to.to_string().ends_with('8') || to.to_string().ends_with('1'))
-            && self.game.legal_targets(from).contains(&to);
-        if promotes {
-            self.ui.pending_promotion = Some((from, to));
-            self.ui.notice = "Choose a piece for your pawn".into();
-            return Task::none();
-        }
-        self.finish_move(id, from, to, Role::Queen)
-    }
-    fn finish_move(
-        &mut self,
-        id: window::Id,
-        from: Square,
-        to: Square,
-        promotion: Role,
-    ) -> Task<Message> {
-        if self.game.is_game_over() {
-            self.ui.notice = format!("Game over: {}", self.game.result());
-            return Task::none();
-        }
-        match self.game.play(from, to, promotion) {
-            Ok(()) => {
-                self.review = None;
-                self.report = None;
-                self.invalidate();
-                self.ui.notice = format!("{:?} to move", self.game.position.side_to_move());
-                self.maybe_search(id)
-            }
-            Err(_) => {
-                self.ui.selected = (self.game.position.color_on(to)
-                    == Some(self.game.position.side_to_move()))
-                .then_some(to);
-                Task::none()
-            }
-        }
-    }
-    /// Accept a game copied from a Play window: apply it now, or ask before
-    /// discarding existing Analysis work.
-    fn receive_copy(&mut self, game: Game, flipped: bool) {
-        if self.has_content() || self.replace_pending() {
-            self.pending_replace = Some(PendingCopy { game, flipped });
-            self.ui.confirmation = Some(Confirmation::ReplaceAnalysis);
-            self.ui.notice = "Incoming game from Play — waiting for your decision".into();
-        } else {
-            self.apply_copy(game, flipped);
-        }
-    }
-    fn apply_copy(&mut self, game: Game, flipped: bool) {
-        self.invalidate();
-        self.game = game;
-        self.review = None;
-        self.report = None;
-        self.flipped = flipped;
-        self.ui.notice = "Game copied from Play — this window is independent from Play".into();
-    }
-    /// Explicitly load a game (e.g. from History) into this window.
-    fn load_game(&mut self, game: Game, notice: &str) {
-        self.invalidate();
-        self.game = game;
-        self.review = None;
-        self.report = None;
-        self.ui.notice = notice.into();
-    }
 }
 
-/// Library window: History listing and Settings. It never owns a game, so
-/// closing it cannot affect any Play session.
-#[derive(Debug)]
-struct LibraryWindow {
-    tab: LibraryTab,
-    pending_resume: Option<usize>,
-}
-impl Default for LibraryWindow {
-    fn default() -> Self {
-        Self {
-            tab: LibraryTab::History,
-            pending_resume: None,
-        }
-    }
-}
-
-/// State owned by one native window. Only the active board window has transient
-/// selection/promotion/confirmation and engine-task state.
-enum WindowState {
-    Stockfish(Box<PlayWindow>),
-    Local(Box<PlayWindow>),
-    Analysis(Box<AnalysisWindow>),
-    Library(LibraryWindow),
-}
-impl WindowState {
-    fn new(kind: WindowKind) -> Self {
-        match kind {
-            WindowKind::Stockfish => {
-                Self::Stockfish(Box::new(PlayWindow::new(WindowKind::Stockfish)))
-            }
-            WindowKind::Local => Self::Local(Box::new(PlayWindow::new(WindowKind::Local))),
-            WindowKind::Analysis => Self::Analysis(Box::default()),
-            WindowKind::Library => Self::Library(LibraryWindow::default()),
-        }
-    }
-    fn kind(&self) -> WindowKind {
-        match self {
-            Self::Stockfish(_) => WindowKind::Stockfish,
-            Self::Local(_) => WindowKind::Local,
-            Self::Analysis(_) => WindowKind::Analysis,
-            Self::Library(_) => WindowKind::Library,
-        }
-    }
-    fn cancel_tasks(&mut self) {
-        match self {
-            Self::Stockfish(w) | Self::Local(w) => w.ui.cancel_tasks(),
-            Self::Analysis(w) => w.ui.cancel_tasks(),
-            Self::Library(_) => {}
-        }
-    }
-    /// Short live status appended to the window title, or `None` while idle.
-    fn status_title(&self) -> Option<String> {
-        match self {
-            Self::Stockfish(w) | Self::Local(w) => {
-                if w.ui.busy {
-                    Some("Thinking…".into())
-                } else if let Some(full) = &w.review {
-                    Some(format!(
-                        "Reviewing {}/{}",
-                        w.game.moves().len(),
-                        full.moves().len()
-                    ))
-                } else if w.game.is_game_over() {
-                    Some(format!("Game over · {}", w.game.result()))
-                } else if w.clock.running_side().is_some() {
-                    Some("Clock running".into())
-                } else {
-                    None
-                }
-            }
-            Self::Analysis(w) => {
-                if w.replace_pending() {
-                    Some("Incoming game".into())
-                } else if let Some(progress) = &w.ui.report_progress {
-                    Some(format!(
-                        "Reviewing game… {}/{}",
-                        progress.load(Ordering::Relaxed),
-                        w.full_game().moves().len() + 1
-                    ))
-                } else if w.ui.busy {
-                    Some("Analyzing…".into())
-                } else if let Some(full) = &w.review {
-                    Some(format!(
-                        "Reviewing {}/{}",
-                        w.game.moves().len(),
-                        full.moves().len()
-                    ))
-                } else if w.game.is_game_over() {
-                    Some(format!("Game over · {}", w.game.result()))
-                } else {
-                    None
-                }
-            }
-            Self::Library(w) => w.pending_resume.map(|_| "Confirm resume".to_owned()),
-        }
-    }
-    fn update(&mut self, app: &mut App, id: window::Id, message: WindowMessage) -> Task<Message> {
-        match self {
-            Self::Stockfish(w) | Self::Local(w) => w.update(app, id, message),
-            Self::Analysis(w) => w.update(app, id, message),
-            Self::Library(w) => w.update(app, id, message),
-        }
-    }
-}
-
-/// Messages addressed to one specific window.
 #[derive(Debug, Clone)]
-enum WindowMessage {
-    // Board interaction.
+enum Message {
+    // Screen switching.
+    Navigate(Screen),
+    LibraryTab(LibraryTab),
+    // Board interaction on the screen on display.
     Click(Square),
     Drag(Square, Square),
     Promote(Promotion),
@@ -742,7 +359,7 @@ enum WindowMessage {
     FenChanged(String),
     LoadFen,
     CopyFen,
-    // Play window controls.
+    // Play screens.
     Player(Player),
     Depth(u32),
     SaveSession,
@@ -754,39 +371,25 @@ enum WindowMessage {
     CancelResult,
     ClockPreset(ClockPreset),
     ClockToggle,
-    // Analysis window controls.
+    // Analysis screen.
     Analyze,
     AnalyzeGame,
     CancelAnalysis,
     ReportMove(usize),
-    // Library window controls.
-    LibraryTab(LibraryTab),
+    // Library screen.
     RequestResume(usize),
     CancelResume,
     ConfirmResume,
     OpenArchived(usize),
-    // Asynchronous results, tagged with the window generation that started them.
+    // Asynchronous results, tagged with the generation of the screen that started them.
     Engine(u64, Result<Analysis, String>),
     Report(u64, Result<GameReport, String>),
     Open,
     Opened(u64, Result<Option<Box<Game>>, String>),
     Save,
     Saved(u64, Result<bool, String>),
-}
-
-/// Application-wide messages: window lifecycle, shared preferences and updates.
-#[derive(Debug, Clone)]
-enum Message {
-    /// Open a window of the given kind, or focus it if it is already open.
-    OpenWindow(WindowKind),
-    /// The close button of a window was pressed (close requests are intercepted).
-    WindowCloseRequested(window::Id),
-    /// A window was actually closed.
-    WindowClosed(window::Id),
-    /// Periodic timer for local clocks and game-review progress.
+    // Shared preferences, updates and the single timer.
     Tick,
-    /// Input or an async result addressed to one window.
-    Window(window::Id, WindowMessage),
     BoardTheme(BoardTheme),
     PieceSet(PieceSet),
     Coordinates(bool),
@@ -811,68 +414,19 @@ fn worker<T: Send + 'static>(
     }
 }
 
-fn window_icon() -> Option<window::Icon> {
-    window::icon::from_rgba(
-        include_bytes!("../assets/ferrum-icon.rgba").to_vec(),
-        64,
-        64,
-    )
-    .ok()
-}
-
-fn window_settings(kind: WindowKind) -> window::Settings {
-    let (size, min_size) = match kind {
-        WindowKind::Library => (Size::new(1000.0, 760.0), Size::new(560.0, 480.0)),
-        _ => (Size::new(1200.0, 800.0), Size::new(520.0, 500.0)),
-    };
-    window::Settings {
-        size,
-        min_size: Some(min_size),
-        icon: window_icon(),
-        // Close requests are subscribed to and answered by App::close_window so
-        // running engine tasks can be cancelled and the last window can exit.
-        exit_on_close_request: false,
-        ..window::Settings::default()
-    }
-}
-
-/// Shared launcher bar shown at the top of every window.
-fn nav_bar(current: WindowKind, compact: bool) -> Element<'static, Message> {
-    let brand: Element<'static, Message> = if compact {
-        iced::widget::space().width(Length::Fill).into()
-    } else {
-        column![
-            text("FERRUM").size(19),
-            text("CHESS STUDIO").size(10).color(muted())
-        ]
-        .width(Length::Fill)
-        .into()
-    };
-    let nav_button = |label: &'static str, kind: WindowKind| {
-        button(text(label).size(13))
-            .on_press(Message::OpenWindow(kind))
-            .style(if current == kind {
-                button::primary
-            } else {
-                button::secondary
-            })
-            .padding([6, 9])
-    };
-    row![
-        brand,
-        nav_button("Play vs Stockfish", WindowKind::Stockfish),
-        nav_button("Local game", WindowKind::Local),
-        nav_button("Analysis", WindowKind::Analysis),
-        nav_button("Library", WindowKind::Library)
-    ]
-    .spacing(5)
-    .align_y(iced::Alignment::Center)
-    .into()
-}
-
-/// Owns every open window plus application-wide state shared by all windows.
+/// The single application state: four in-app screens, one window.
 struct App {
-    windows: HashMap<window::Id, WindowState>,
+    screen: Screen,
+    stockfish: PlaySession,
+    local: PlaySession,
+    analysis: AnalysisSession,
+    // Transient state of the screen on display.
+    ui: BoardUi,
+    pending_replace: Option<PendingCopy>,
+    // Library screen.
+    library_tab: LibraryTab,
+    pending_resume: Option<usize>,
+    // Shared application-wide state.
     preferences: Preferences,
     settings_error: Option<String>,
     update_checking: bool,
@@ -884,12 +438,18 @@ struct App {
     session_dir: Option<std::path::PathBuf>,
     session_entries: Vec<SessionEntry>,
     session_warning: Option<String>,
-    exit_requested: bool,
 }
 impl Default for App {
     fn default() -> Self {
         Self {
-            windows: HashMap::new(),
+            screen: Screen::Stockfish,
+            stockfish: PlaySession::default(),
+            local: PlaySession::default(),
+            analysis: AnalysisSession::default(),
+            ui: BoardUi::default(),
+            pending_replace: None,
+            library_tab: LibraryTab::History,
+            pending_resume: None,
             preferences: Preferences::load(),
             settings_error: None,
             update_checking: false,
@@ -909,151 +469,516 @@ impl Default for App {
             },
             session_entries: Vec::new(),
             session_warning: None,
-            exit_requested: false,
         }
     }
 }
 
 impl App {
-    /// Starts the daemon with the main "Play vs Stockfish" window.
-    fn boot() -> (Self, Task<Message>) {
-        let mut app = Self::default();
-        let task = app.request_window(WindowKind::Stockfish);
-        (app, task)
+    // ----- navigation and accessors: board, panel and title read the same state -----
+
+    fn is_local(&self) -> bool {
+        self.screen == Screen::Local
     }
-    fn title(&self, id: window::Id) -> String {
-        match self.windows.get(&id) {
-            Some(state) => match state.status_title() {
-                Some(status) => format!("Ferrum Chess — {} · {status}", state.kind().title()),
-                None => format!("Ferrum Chess — {}", state.kind().title()),
-            },
-            None => "Ferrum Chess".into(),
+    fn is_stockfish(&self) -> bool {
+        self.screen == Screen::Stockfish
+    }
+    fn in_analysis(&self) -> bool {
+        self.screen == Screen::Analysis
+    }
+    fn in_library(&self) -> bool {
+        self.screen == Screen::Library
+    }
+    fn play(&self) -> &PlaySession {
+        if self.screen == Screen::Local {
+            &self.local
+        } else {
+            &self.stockfish
         }
     }
-    fn view(&self, id: window::Id) -> Element<'_, Message> {
-        responsive(move |size| self.layout(id, size)).into()
-    }
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![
-            window::close_requests().map(Message::WindowCloseRequested),
-            window::close_events().map(Message::WindowClosed),
-        ];
-        let needs_tick = self.windows.values().any(|state| match state {
-            WindowState::Local(w) => w.clock.running_side().is_some(),
-            WindowState::Analysis(w) => w.ui.report_progress.is_some(),
-            _ => false,
-        });
-        if needs_tick {
-            subscriptions
-                .push(iced::time::every(Duration::from_millis(200)).map(|_| Message::Tick));
+    fn play_mut(&mut self) -> &mut PlaySession {
+        if self.screen == Screen::Local {
+            &mut self.local
+        } else {
+            &mut self.stockfish
         }
-        Subscription::batch(subscriptions)
+    }
+    /// The position currently shown on the board of the screen on display.
+    fn game(&self) -> &Game {
+        match self.screen {
+            Screen::Analysis => &self.analysis.game,
+            Screen::Local => &self.local.game,
+            _ => &self.stockfish.game,
+        }
+    }
+    /// The full line while an earlier ply is being reviewed.
+    fn review(&self) -> Option<&Game> {
+        match self.screen {
+            Screen::Analysis => self.analysis.review.as_ref(),
+            Screen::Local => self.local.review.as_ref(),
+            _ => self.stockfish.review.as_ref(),
+        }
+    }
+    fn full_game(&self) -> &Game {
+        self.review().unwrap_or_else(|| self.game())
+    }
+    fn depth(&self) -> u32 {
+        match self.screen {
+            Screen::Analysis => self.analysis.depth,
+            Screen::Local => self.local.depth,
+            _ => self.stockfish.depth,
+        }
+    }
+    fn flipped(&self) -> bool {
+        match self.screen {
+            Screen::Analysis => self.analysis.flipped,
+            Screen::Local => self.local.flipped,
+            _ => self.stockfish.flipped,
+        }
+    }
+    fn current_ply(&self) -> usize {
+        self.game().moves().len()
+    }
+    fn total_plies(&self) -> usize {
+        self.full_game().moves().len()
+    }
+    fn game_and_review_mut(&mut self) -> (&mut Game, &mut Option<Game>) {
+        match self.screen {
+            Screen::Analysis => (&mut self.analysis.game, &mut self.analysis.review),
+            Screen::Local => (&mut self.local.game, &mut self.local.review),
+            _ => (&mut self.stockfish.game, &mut self.stockfish.review),
+        }
+    }
+    /// Drop transient interaction state and any pending incoming game. A fresh
+    /// generation makes results of already-cancelled tasks stale.
+    fn invalidate(&mut self) {
+        self.ui.invalidate();
+        self.pending_replace = None;
+    }
+    fn replace_pending(&self) -> bool {
+        self.ui.confirmation == Some(Confirmation::ReplaceAnalysis)
+    }
+    /// Short live status shown in the hero pill and the window title.
+    fn live_status(&self) -> Option<String> {
+        match self.screen {
+            Screen::Stockfish | Screen::Local => {
+                if self.ui.busy {
+                    Some("Thinking…".into())
+                } else if let Some(full) = self.review() {
+                    Some(format!(
+                        "Reviewing {}/{}",
+                        self.current_ply(),
+                        full.moves().len()
+                    ))
+                } else if self.game().is_game_over() {
+                    Some(format!("Game over · {}", self.game().result()))
+                } else if self.local.clock.running_side().is_some() {
+                    Some("Clock running".into())
+                } else {
+                    None
+                }
+            }
+            Screen::Analysis => {
+                if self.replace_pending() {
+                    Some("Incoming game".into())
+                } else if let Some(progress) = &self.ui.report_progress {
+                    Some(format!(
+                        "Reviewing game… {}/{}",
+                        progress.load(Ordering::Relaxed),
+                        self.total_plies() + 1
+                    ))
+                } else if self.ui.busy {
+                    Some("Analyzing…".into())
+                } else if let Some(full) = self.review() {
+                    Some(format!(
+                        "Reviewing {}/{}",
+                        self.current_ply(),
+                        full.moves().len()
+                    ))
+                } else if self.game().is_game_over() {
+                    Some(format!("Game over · {}", self.game().result()))
+                } else {
+                    None
+                }
+            }
+            Screen::Library => self.pending_resume.map(|_| "Confirm resume".to_owned()),
+        }
+    }
+    fn title(&self) -> String {
+        match self.live_status() {
+            Some(status) => format!("Ferrum Chess — {} · {status}", self.screen.title()),
+            None => format!("Ferrum Chess — {}", self.screen.title()),
+        }
     }
 
-    // ----- window registry and lifecycle -----
+    // ----- screen transitions -----
 
-    fn window_id(&self, kind: WindowKind) -> Option<window::Id> {
-        self.windows
-            .iter()
-            .find_map(|(id, state)| (state.kind() == kind).then_some(*id))
-    }
-    /// Return the existing window of `kind` (focusing it) or create its state and
-    /// open a new native window. `window::open` allocates the Id immediately, so
-    /// state can be inserted and payloads delivered before the OS window exists.
-    fn focus_or_open(&mut self, kind: WindowKind) -> (window::Id, Task<Message>) {
-        if let Some(id) = self.window_id(kind) {
-            return (id, window::gain_focus(id));
+    /// Switch to another in-app screen. Pausing, cancelling and clearing happen
+    /// here so no per-move state or background task leaks between screens.
+    fn show_screen(&mut self, screen: Screen) -> Task<Message> {
+        if screen == self.screen {
+            return Task::none();
         }
-        let (id, task) = window::open(window_settings(kind));
-        self.windows.insert(id, WindowState::new(kind));
-        (id, task.discard())
+        self.local.clock.pause();
+        self.invalidate();
+        self.pending_resume = None;
+        self.screen = screen;
+        self.ui.panel_tab = PanelTab::Moves;
+        match screen {
+            Screen::Stockfish | Screen::Local => self.enter_play(),
+            Screen::Analysis => {
+                self.enter_analysis();
+                Task::none()
+            }
+            Screen::Library => {
+                self.reload_library();
+                Task::none()
+            }
+        }
     }
-    fn request_window(&mut self, kind: WindowKind) -> Task<Message> {
-        let (_, task) = self.focus_or_open(kind);
-        if kind == WindowKind::Library {
-            self.reload_library();
+    /// Entering a Play screen: resume the engine if it is its turn, otherwise
+    /// state whose move it is.
+    fn enter_play(&mut self) -> Task<Message> {
+        if self.play().is_reviewing() {
+            let total = self.total_plies();
+            self.ui.notice = format!(
+                "Reviewing move {} of {total} — return to the latest move to play",
+                self.current_ply()
+            );
+            return Task::none();
+        }
+        let task = self.maybe_search();
+        if !self.ui.busy && !self.game().is_game_over() {
+            self.ui.notice = format!("{:?} to move", self.game().position.side_to_move());
         }
         task
     }
-    /// Remove a window's state, cancel its running engine task and close the native
-    /// window. Closing the last window requests application exit.
-    fn close_window(&mut self, id: window::Id) -> Task<Message> {
-        let Some(mut state) = self.windows.remove(&id) else {
-            return Task::none();
+    fn enter_analysis(&mut self) {
+        self.ui.notice = if self.analysis.is_reviewing() {
+            format!(
+                "Reviewing move {} of {} — return to the latest move to continue",
+                self.current_ply(),
+                self.total_plies()
+            )
+        } else if self.analysis.game.is_game_over() {
+            format!(
+                "Analysis board — game over ({})",
+                self.analysis.game.result()
+            )
+        } else {
+            format!(
+                "Analysis board — {:?} to move",
+                self.analysis.game.position.side_to_move()
+            )
         };
-        state.cancel_tasks();
-        let mut tasks = vec![window::close(id)];
-        if self.windows.is_empty() && !self.exit_requested {
-            self.exit_requested = true;
-            tasks.push(iced::exit());
-        }
-        Task::batch(tasks)
     }
-    /// Handles the `Closed` event; normally the state is already gone because
-    /// `close_window` removed it, but an externally destroyed window is cleaned here.
-    fn window_closed(&mut self, id: window::Id) -> Task<Message> {
-        if let Some(mut state) = self.windows.remove(&id) {
-            state.cancel_tasks();
+    /// Switch from a Play screen to Analysis with a copy of the current line.
+    fn deliver_copy_to_analysis(&mut self, game: Game, flipped: bool) -> Task<Message> {
+        let task = self.show_screen(Screen::Analysis);
+        if self.analysis.has_content() || self.pending_replace.is_some() {
+            self.pending_replace = Some(PendingCopy { game, flipped });
+            self.ui.confirmation = Some(Confirmation::ReplaceAnalysis);
+            self.ui.notice = "Incoming game from Play — waiting for your decision".into();
+        } else {
+            self.apply_copy_to_analysis(game, flipped);
         }
-        if self.windows.is_empty() && !self.exit_requested {
-            self.exit_requested = true;
-            return iced::exit();
+        task
+    }
+    fn apply_copy_to_analysis(&mut self, game: Game, flipped: bool) {
+        self.invalidate();
+        self.analysis.game = game;
+        self.analysis.review = None;
+        self.analysis.report = None;
+        self.analysis.flipped = flipped;
+        self.ui.notice =
+            "Game copied from Play — this screen is independent from your Play games".into();
+    }
+    /// Load a saved session into its own Play screen and switch to it.
+    fn resume_into_play(&mut self, session: Session) -> Task<Message> {
+        let screen = match session.mode {
+            SessionMode::Stockfish => Screen::Stockfish,
+            SessionMode::Local => Screen::Local,
+        };
+        self.local.clock.pause();
+        self.invalidate();
+        self.pending_resume = None;
+        self.screen = screen;
+        self.ui.panel_tab = PanelTab::Moves;
+        let target = if screen == Screen::Local {
+            &mut self.local
+        } else {
+            &mut self.stockfish
+        };
+        target.game = session.game;
+        target.review = None;
+        target.player = Player::from_side(session.player);
+        target.flipped = session.flipped;
+        target.depth = session.depth;
+        target.clock = Clock::default();
+        target.last_archived_pgn = None;
+        self.ui.notice = "Session restored; clock is off".into();
+        self.maybe_search()
+    }
+    /// Open an archived game in the Analysis screen without touching Play games.
+    fn show_archived_in_analysis(&mut self, game: Game) -> Task<Message> {
+        self.local.clock.pause();
+        self.invalidate();
+        self.pending_resume = None;
+        self.screen = Screen::Analysis;
+        self.ui.panel_tab = PanelTab::Moves;
+        self.analysis.game = game;
+        self.analysis.review = None;
+        self.analysis.report = None;
+        self.ui.notice = "Archived game loaded for analysis".into();
+        Task::none()
+    }
+
+    // ----- local clock (Local game screen only) -----
+
+    fn sync_clock(&mut self) {
+        if !self.is_local() {
+            return;
+        }
+        if self.local.is_reviewing() || self.local.game.is_game_over() {
+            self.local.clock.pause();
+            return;
+        }
+        if let Some(side) = self.local.clock.sync(Instant::now()) {
+            if self.local.game.flag(side).is_ok() {
+                self.invalidate();
+                self.ui.notice = format!(
+                    "{side:?} ran out of time. Result: {}",
+                    self.local.game.result()
+                );
+            }
+        }
+    }
+    fn clock_allows_move(&self) -> bool {
+        !self.is_local()
+            || !self.local.clock.enabled()
+            || self.local.clock.running_side() == Some(self.local.game.position.side_to_move())
+    }
+    fn clock_after_move(&mut self, moved: Side) {
+        if self.is_local() {
+            self.local.clock.completed_move(moved, Instant::now());
+            if self.local.game.is_game_over() {
+                self.local.clock.pause();
+            }
+        }
+    }
+
+    // ----- engine and game review tasks -----
+
+    fn search(&mut self) -> Task<Message> {
+        if !self.screen.is_board() || self.is_local() {
+            return Task::none();
+        }
+        if self.game().is_game_over() {
+            self.ui.notice = format!("Game over: {}", self.game().result());
+            return Task::none();
+        }
+        let fen = self.game().initial_fen();
+        let moves = self.game().uci_moves();
+        let depth = self.depth();
+        let generation = self.ui.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ui.busy = true;
+        self.ui.notice = if self.in_analysis() {
+            "Analyzing position…".into()
+        } else {
+            "Stockfish is thinking…".into()
+        };
+        self.ui.search_cancel = Some(Arc::clone(&cancel));
+        Task::perform(
+            worker(move || engine::analyze_history_with_cancel(fen, moves, depth, cancel)),
+            move |result| Message::Engine(generation, result.and_then(std::convert::identity)),
+        )
+    }
+    fn maybe_search(&mut self) -> Task<Message> {
+        if !self.screen.is_board() {
+            return Task::none();
+        }
+        if self.game().is_game_over() {
+            self.ui.notice = format!("Game over: {}", self.game().result());
+            return Task::none();
+        }
+        if self.in_analysis() {
+            return self.search();
+        }
+        if self.is_stockfish() {
+            let session = &self.stockfish;
+            if session.review.is_none()
+                && session.game.position.side_to_move() != session.player.side()
+            {
+                return self.search();
+            }
         }
         Task::none()
     }
-    // ----- payload delivery between windows -----
+    fn analyze_game(&mut self) -> Task<Message> {
+        if !self.in_analysis() {
+            return Task::none();
+        }
+        if self.ui.busy || self.ui.pending_promotion.is_some() || self.ui.confirmation.is_some() {
+            self.ui.notice =
+                "Finish the current move or wait for the engine before reviewing the game".into();
+            return Task::none();
+        }
+        let game = self.analysis.full_game().clone();
+        if game.moves().is_empty() {
+            self.ui.notice = "Play or load a game before analyzing it".into();
+            return Task::none();
+        }
+        self.invalidate();
+        self.analysis.report = None;
+        self.ui.busy = true;
+        self.ui.notice = "Analyzing every position with Stockfish…".into();
+        let generation = self.ui.generation;
+        let depth = self.analysis.depth;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.ui.search_cancel = Some(Arc::clone(&cancel));
+        self.ui.report_progress = Some(Arc::clone(&progress));
+        Task::perform(
+            worker(move || report::analyze_game_with_cancel(&game, depth, cancel, progress)),
+            move |result| Message::Report(generation, result.and_then(std::convert::identity)),
+        )
+    }
 
-    /// Route a Play game into the Analysis window, opening or focusing it. The
-    /// Analysis window decides whether the copy needs confirmation.
-    fn deliver_copy_to_analysis(&mut self, game: Game, flipped: bool) -> Task<Message> {
-        let (target, task) = self.focus_or_open(WindowKind::Analysis);
-        self.with_other_window(target, |state| {
-            if let WindowState::Analysis(analysis) = state {
-                analysis.receive_copy(game, flipped);
-            }
-        });
-        task
+    // ----- board operations shared by the board screens -----
+
+    fn move_piece(&mut self, from: Square, to: Square) -> Task<Message> {
+        if self.ui.busy
+            || !self.clock_allows_move()
+            || self.ui.pending_promotion.is_some()
+            || self.ui.confirmation.is_some()
+            || self.game().is_game_over()
+            || self.review().is_some()
+            || (self.is_stockfish()
+                && self.game().position.side_to_move() != self.stockfish.player.side())
+        {
+            return Task::none();
+        }
+        let promotes = self.game().position.piece_on(from) == Some(Role::Pawn)
+            && (to.to_string().ends_with('8') || to.to_string().ends_with('1'))
+            && self.game().legal_targets(from).contains(&to);
+        if promotes {
+            self.ui.pending_promotion = Some((from, to));
+            self.ui.notice = "Choose a piece for your pawn".into();
+            return Task::none();
+        }
+        self.finish_move(from, to, Role::Queen)
     }
-    fn deliver_archived_game(&mut self, game: Game) -> Task<Message> {
-        let (target, task) = self.focus_or_open(WindowKind::Analysis);
-        self.with_other_window(target, |state| {
-            if let WindowState::Analysis(analysis) = state {
-                analysis.load_game(game, "Archived game loaded for analysis");
+    fn finish_move(&mut self, from: Square, to: Square, promotion: Role) -> Task<Message> {
+        if self.in_analysis() {
+            if self.analysis.game.is_game_over() {
+                self.ui.notice = format!("Game over: {}", self.analysis.game.result());
+                return Task::none();
             }
-        });
-        task
-    }
-    /// Load a saved session into its own Play window (Stockfish or Local), opening
-    /// or focusing that window. Other windows are never modified.
-    fn deliver_resume(&mut self, session: Session) -> Task<Message> {
-        let kind = match session.mode {
-            SessionMode::Stockfish => WindowKind::Stockfish,
-            SessionMode::Local => WindowKind::Local,
-        };
-        let (target, task) = self.focus_or_open(kind);
-        let search = self
-            .with_other_window(target, |state| match state {
-                WindowState::Stockfish(w) | WindowState::Local(w) => {
-                    w.load_session(session, target)
+            return match self.analysis.game.play(from, to, promotion) {
+                Ok(()) => {
+                    self.analysis.review = None;
+                    self.analysis.report = None;
+                    self.invalidate();
+                    self.ui.notice =
+                        format!("{:?} to move", self.analysis.game.position.side_to_move());
+                    self.maybe_search()
                 }
-                _ => Task::none(),
-            })
-            .unwrap_or_else(Task::none);
-        Task::batch([task, search])
+                Err(_) => {
+                    self.ui.selected = (self.analysis.game.position.color_on(to)
+                        == Some(self.analysis.game.position.side_to_move()))
+                    .then_some(to);
+                    Task::none()
+                }
+            };
+        }
+        let was_over = self.play().game.is_game_over();
+        self.sync_clock();
+        if !was_over && self.play().game.is_game_over() {
+            // The clock flagged during sync_clock, which already reported the result.
+            return Task::none();
+        }
+        if self.play().game.is_game_over() || !self.clock_allows_move() {
+            self.ui.notice = "Start the clock before moving".into();
+            return Task::none();
+        }
+        let moved = self.play().game.position.side_to_move();
+        match self.play_mut().game.play(from, to, promotion) {
+            Ok(()) => {
+                self.clock_after_move(moved);
+                self.play_mut().review = None;
+                self.invalidate();
+                self.ui.notice = format!("{:?} to move", self.play().game.position.side_to_move());
+                self.maybe_search()
+            }
+            Err(_) => {
+                self.ui.selected = (self.play().game.position.color_on(to)
+                    == Some(self.play().game.position.side_to_move()))
+                .then_some(to);
+                Task::none()
+            }
+        }
     }
-    fn with_other_window<R>(
-        &mut self,
-        id: window::Id,
-        f: impl FnOnce(&mut WindowState) -> R,
-    ) -> Option<R> {
-        let mut state = self.windows.remove(&id)?;
-        let result = f(&mut state);
-        self.windows.insert(id, state);
-        Some(result)
+    /// Move the board cursor to `ply` of the full line on the current screen.
+    fn review_ply(&mut self, ply: usize) -> bool {
+        if !self.screen.is_board() {
+            return false;
+        }
+        self.local.clock.pause();
+        let full_game = self.full_game().clone();
+        let Some(position) = full_game.at_ply(ply) else {
+            return false;
+        };
+        let total = full_game.moves().len();
+        self.invalidate();
+        let (game, review) = self.game_and_review_mut();
+        *game = position;
+        *review = (ply < total).then_some(full_game);
+        self.ui.notice = if ply < total {
+            format!("Reviewing move {ply} of {total} — return to the latest move to play")
+        } else {
+            "Latest position".into()
+        };
+        true
     }
 
-    // ----- history / sessions / preferences -----
+    // ----- archiving, history listings and shared settings -----
 
+    fn archive_finished(&mut self) {
+        if !self.screen.is_play() {
+            return;
+        }
+        let is_local = self.screen == Screen::Local;
+        let play = if is_local {
+            &mut self.local
+        } else {
+            &mut self.stockfish
+        };
+        if play.is_reviewing() {
+            return;
+        }
+        if !play.game.is_game_over() {
+            play.last_archived_pgn = None;
+            return;
+        }
+        let pgn = play.game.to_pgn();
+        if play.last_archived_pgn.as_deref() == Some(pgn.as_str()) {
+            return;
+        }
+        let Some(dir) = self.archive_dir.clone() else {
+            if !cfg!(test) {
+                self.archive_error = Some("Game history directory is unavailable".into());
+            }
+            return;
+        };
+        let mode = if is_local { "Local" } else { "Stockfish" };
+        match archive::save(&dir, &play.game, mode) {
+            Ok(()) => {
+                play.last_archived_pgn = Some(pgn);
+                self.archive_error = None;
+            }
+            Err(error) => self.archive_error = Some(error),
+        }
+    }
     fn reload_archive(&mut self) {
         match self
             .archive_dir
@@ -1084,114 +1009,71 @@ impl App {
             Err(error) => self.session_warning = Some(error),
         }
     }
-    /// Refresh the Library lists and dismiss stale resume prompts.
+    /// Refresh the Library lists and dismiss a stale resume prompt.
     fn reload_library(&mut self) {
         self.reload_archive();
         self.reload_sessions();
-        for state in self.windows.values_mut() {
-            if let WindowState::Library(library) = state {
-                library.pending_resume = None;
-            }
-        }
+        self.pending_resume = None;
     }
     fn save_preferences(&mut self) {
         self.settings_error = self.preferences.save().err();
     }
-    /// Archive a finished Play game once. Uses only that window's state, so two
-    /// Play windows never archive each other's games.
-    fn archive_if_finished(&mut self, id: window::Id) {
-        let Some(state) = self.windows.get_mut(&id) else {
-            return;
-        };
-        let play = match state {
-            WindowState::Stockfish(w) | WindowState::Local(w) => w,
-            _ => return,
-        };
-        if play.is_reviewing() {
-            return;
+    fn select_library_tab(&mut self, tab: LibraryTab) {
+        if self.library_tab != tab {
+            self.library_tab = tab;
+            self.pending_resume = None;
         }
-        if !play.game.is_game_over() {
-            play.last_archived_pgn = None;
-            return;
-        }
-        let pgn = play.game.to_pgn();
-        if play.last_archived_pgn.as_deref() == Some(pgn.as_str()) {
-            return;
-        }
-        let Some(dir) = self.archive_dir.clone() else {
-            if !cfg!(test) {
-                self.archive_error = Some("Game history directory is unavailable".into());
-            }
-            return;
-        };
-        match archive::save(&dir, &play.game, play.kind.label()) {
-            Ok(()) => {
-                play.last_archived_pgn = Some(pgn);
-                self.archive_error = None;
-            }
-            Err(error) => self.archive_error = Some(error),
+        if tab == LibraryTab::History {
+            self.reload_archive();
+            self.reload_sessions();
         }
     }
-    /// One timer tick: charge local clocks in every Local window and archive any
-    /// game that just ended. Analysis review progress needs no state change.
     fn tick(&mut self) {
-        for state in self.windows.values_mut() {
-            if let WindowState::Local(w) = state {
-                w.sync_clock();
-            }
-        }
-        let ids: Vec<window::Id> = self
-            .windows
-            .iter()
-            .filter_map(|(id, state)| match state {
-                WindowState::Stockfish(_) | WindowState::Local(_) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        for id in ids {
-            self.archive_if_finished(id);
+        // Clock charging and archiving happen in update() around every message,
+        // including this periodic Tick that keeps the UI refreshed.
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.ui.cancel_tasks();
+    }
+}
+impl App {
+    fn subscription(&self) -> Subscription<Message> {
+        let ticking = (self.screen == Screen::Local && self.local.clock.running_side().is_some())
+            || (self.screen == Screen::Analysis && self.ui.report_progress.is_some());
+        if ticking {
+            iced::time::every(Duration::from_millis(200)).map(|_| Message::Tick)
+        } else {
+            Subscription::none()
         }
     }
-
-    // ----- MVU update -----
-
+    fn view(&self) -> Element<'_, Message> {
+        responsive(move |size| self.layout(size)).into()
+    }
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.sync_clock();
+        self.archive_finished();
+        let task = self.handle_message(message);
+        self.archive_finished();
+        task
+    }
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::OpenWindow(kind) => self.request_window(kind),
-            Message::WindowCloseRequested(id) => self.close_window(id),
-            Message::WindowClosed(id) => self.window_closed(id),
-            Message::Tick => {
-                self.tick();
-                Task::none()
-            }
-            Message::Window(id, message) => {
-                let Some(mut state) = self.windows.remove(&id) else {
-                    // The window was closed while the task was in flight.
-                    return Task::none();
-                };
-                let task = state.update(self, id, message);
-                self.windows.insert(id, state);
-                if let Some(WindowState::Stockfish(_) | WindowState::Local(_)) =
-                    self.windows.get(&id)
-                {
-                    self.archive_if_finished(id);
-                }
-                task
-            }
+            Message::Navigate(screen) => return self.show_screen(screen),
+            Message::Tick => self.tick(),
             Message::BoardTheme(theme) => {
                 self.preferences.board = theme;
                 self.save_preferences();
-                Task::none()
             }
             Message::PieceSet(set) => {
                 self.preferences.pieces = set;
                 self.save_preferences();
-                Task::none()
             }
             Message::Coordinates(value) => {
                 self.preferences.coordinates = value;
                 self.save_preferences();
-                Task::none()
             }
             Message::CheckUpdates => {
                 if self.update_checking {
@@ -1199,14 +1081,13 @@ impl App {
                 }
                 self.update_checking = true;
                 self.update_status = None;
-                Task::perform(worker(updates::check), |result| {
+                return Task::perform(worker(updates::check), |result| {
                     Message::UpdateChecked(result.and_then(std::convert::identity))
-                })
+                });
             }
             Message::UpdateChecked(result) => {
                 self.update_checking = false;
                 self.update_status = Some(result);
-                Task::none()
             }
             Message::OpenRelease => {
                 if matches!(self.update_status, Some(Ok(UpdateStatus::Available(_)))) {
@@ -1214,56 +1095,1090 @@ impl App {
                         Message::BrowserOpened(result.and_then(std::convert::identity))
                     });
                 }
-                Task::none()
             }
             Message::BrowserOpened(result) => {
                 if let Err(error) = result {
                     self.update_status = Some(Err(error));
                 }
-                Task::none()
             }
+            Message::LibraryTab(tab) => {
+                if self.in_library() {
+                    self.select_library_tab(tab);
+                }
+            }
+            Message::RequestResume(index) => {
+                if self.in_library()
+                    && self.library_tab == LibraryTab::History
+                    && index < self.session_entries.len()
+                {
+                    self.pending_resume = Some(index);
+                }
+            }
+            Message::CancelResume => {
+                if self.in_library() {
+                    self.pending_resume = None;
+                }
+            }
+            Message::ConfirmResume => {
+                if !self.in_library() {
+                    return Task::none();
+                }
+                let Some(entry) = self
+                    .pending_resume
+                    .take()
+                    .and_then(|index| self.session_entries.get(index).cloned())
+                else {
+                    return Task::none();
+                };
+                return self.resume_into_play(entry.session);
+            }
+            Message::OpenArchived(index) => {
+                if !self.in_library() {
+                    return Task::none();
+                }
+                let Some(entry) = self.archive_entries.get(index).cloned() else {
+                    return Task::none();
+                };
+                match Game::from_pgn(entry.pgn.as_bytes()) {
+                    Ok(game) => {
+                        self.pending_resume = None;
+                        return self.show_archived_in_analysis(game);
+                    }
+                    Err(error) => {
+                        self.history_warning = Some(format!("Cannot open saved game: {error}"));
+                    }
+                }
+            }
+            Message::Engine(generation, result) => return self.on_engine(generation, result),
+            Message::Report(generation, result) => return self.on_report(generation, result),
+            Message::Opened(generation, result) => return self.on_opened(generation, result),
+            Message::Saved(generation, result) => return self.on_saved(generation, result),
+            other => {
+                return match self.screen {
+                    Screen::Stockfish | Screen::Local => self.handle_play(other),
+                    Screen::Analysis => self.handle_analysis(other),
+                    Screen::Library => Task::none(),
+                };
+            }
+        }
+        Task::none()
+    }
+
+    // ----- engine / review / file results: only accepted by the screen that asked -----
+
+    fn on_engine(&mut self, generation: u64, result: Result<Analysis, String>) -> Task<Message> {
+        if generation != self.ui.generation
+            || !matches!(self.screen, Screen::Stockfish | Screen::Analysis)
+        {
+            return Task::none();
+        }
+        self.ui.busy = false;
+        self.ui.search_cancel = None;
+        match result {
+            Ok(analysis) => {
+                self.ui.notice = format!(
+                    "Evaluation (White): {} · depth {} · best {}",
+                    analysis.score, analysis.depth, analysis.best_move
+                );
+                if self.is_stockfish()
+                    && self.stockfish.review.is_none()
+                    && self.stockfish.game.position.side_to_move() != self.stockfish.player.side()
+                {
+                    self.ui.hint = None;
+                    if let Err(error) = self.stockfish.game.play_uci(&analysis.best_move) {
+                        self.ui.notice = error;
+                    } else if self.stockfish.game.is_game_over() {
+                        self.ui.notice = format!("Game over: {}", self.stockfish.game.result());
+                    }
+                } else {
+                    // Analysis draws the engine's suggestion as an arrow; never auto-plays it.
+                    self.ui.hint = Some(analysis);
+                }
+            }
+            Err(error) => self.ui.notice = error,
+        }
+        Task::none()
+    }
+    fn on_report(&mut self, generation: u64, result: Result<GameReport, String>) -> Task<Message> {
+        if generation != self.ui.generation || !self.in_analysis() {
+            return Task::none();
+        }
+        self.ui.busy = false;
+        self.ui.search_cancel = None;
+        self.ui.report_progress = None;
+        match result {
+            Ok(report) => {
+                self.ui.notice = format!("Game review complete: {} moves", report.moves.len());
+                self.analysis.report = Some(report);
+            }
+            Err(error) => self.ui.notice = error,
+        }
+        Task::none()
+    }
+    fn on_opened(
+        &mut self,
+        generation: u64,
+        result: Result<Option<Box<Game>>, String>,
+    ) -> Task<Message> {
+        if !self.screen.is_board() {
+            return Task::none();
+        }
+        if generation != self.ui.generation {
+            if matches!(result, Ok(Some(_))) {
+                self.ui.notice =
+                    "Position changed while the dialog was open; PGN not loaded".into();
+            }
+            return Task::none();
+        }
+        match result {
+            Ok(Some(game)) => {
+                self.invalidate();
+                if self.in_analysis() {
+                    self.analysis.game = *game;
+                    self.analysis.review = None;
+                    self.analysis.report = None;
+                } else {
+                    let play = self.play_mut();
+                    play.clock.reset();
+                    play.game = *game;
+                    play.review = None;
+                    play.last_archived_pgn = None;
+                }
+                self.ui.notice = "PGN loaded".into();
+                return self.maybe_search();
+            }
+            Ok(None) => {}
+            Err(error) => self.ui.notice = format!("Cannot open PGN: {error}"),
+        }
+        Task::none()
+    }
+    fn on_saved(&mut self, generation: u64, result: Result<bool, String>) -> Task<Message> {
+        if generation != self.ui.generation || !self.screen.is_board() {
+            return Task::none();
+        }
+        match result {
+            Ok(true) => self.ui.notice = "PGN saved".into(),
+            Ok(false) => {}
+            Err(error) => self.ui.notice = format!("Cannot save PGN: {error}"),
+        }
+        Task::none()
+    }
+
+    // ----- Play vs Stockfish / Local game screen -----
+
+    fn handle_play(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Click(square) => {
+                if self.ui.busy
+                    || !self.clock_allows_move()
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.play().game.is_game_over()
+                    || self.play().review.is_some()
+                    || (self.is_stockfish()
+                        && self.play().game.position.side_to_move() != self.stockfish.player.side())
+                {
+                    return Task::none();
+                }
+                if let Some(from) = self.ui.selected.filter(|from| *from != square) {
+                    return self.move_piece(from, square);
+                }
+                self.ui.selected = (self.play().game.position.color_on(square)
+                    == Some(self.play().game.position.side_to_move()))
+                .then_some(square);
+            }
+            Message::Drag(from, to) => return self.move_piece(from, to),
+            Message::Promote(promotion) => {
+                if let Some((from, to)) = self.ui.pending_promotion.take() {
+                    return self.finish_move(from, to, promotion.role());
+                }
+            }
+            Message::CancelPromotion => {
+                self.ui.pending_promotion = None;
+                self.ui.selected = None;
+                self.ui.notice = "Promotion cancelled".into();
+            }
+            Message::Panel(tab) => self.ui.panel_tab = tab,
+            Message::Player(player) => {
+                if !self.is_stockfish() || self.stockfish.player == player {
+                    // Re-selecting the current side is not a request to reset the game.
+                    return Task::none();
+                }
+                if !self.stockfish.is_unstarted() {
+                    self.ui.notice = "Start a new game before changing sides".into();
+                    return Task::none();
+                }
+                self.invalidate();
+                self.stockfish.player = player;
+                self.stockfish.flipped = player == Player::Black;
+                self.stockfish.game = Game::default();
+                self.stockfish.review = None;
+                self.stockfish.clock.reset();
+                self.stockfish.last_archived_pgn = None;
+                self.ui.notice = format!("New game — you play {player}");
+                return self.maybe_search();
+            }
+            Message::Depth(depth) => {
+                // Engine depth is only editable in the Stockfish screen player settings.
+                if self.is_local() || !(1..=32).contains(&depth) || self.depth() == depth {
+                    return Task::none();
+                }
+                self.stockfish.depth = depth;
+                // Restart a running search at the new depth; keep interaction state.
+                self.ui.cancel_tasks();
+                return self.maybe_search();
+            }
+            Message::CopyToAnalysis => {
+                if self.ui.pending_promotion.is_some() || self.ui.confirmation.is_some() {
+                    self.ui.notice = "Finish the current prompt before copying to Analysis".into();
+                    return Task::none();
+                }
+                let game = self.play().full_game().clone();
+                let flipped = self.play().flipped;
+                return self.deliver_copy_to_analysis(game, flipped);
+            }
+            Message::SaveSession => {
+                let play = self.play();
+                let session = Session {
+                    game: play.full_game().clone(),
+                    mode: if self.is_local() {
+                        SessionMode::Local
+                    } else {
+                        SessionMode::Stockfish
+                    },
+                    player: if self.is_local() {
+                        Side::White
+                    } else {
+                        play.player.side()
+                    },
+                    flipped: play.flipped,
+                    depth: play.depth,
+                };
+                let result = self
+                    .session_dir
+                    .as_ref()
+                    .ok_or_else(|| "Session directory is unavailable".to_owned())
+                    .and_then(|dir| session::save(dir, &session));
+                match result {
+                    Ok(()) => {
+                        self.session_warning = None;
+                        self.ui.notice =
+                            "Progress saved locally. Clock times are not saved.".into();
+                    }
+                    Err(error) => {
+                        self.session_warning = Some(error.clone());
+                        self.ui.notice = error;
+                    }
+                }
+            }
+            Message::MoveTextChanged(value) => self.ui.move_input = value,
+            Message::SubmitMove => {
+                if self.ui.busy
+                    || !self.clock_allows_move()
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.play().review.is_some()
+                    || self.play().game.is_game_over()
+                    || (self.is_stockfish()
+                        && self.play().game.position.side_to_move() != self.stockfish.player.side())
+                {
+                    self.ui.notice = "Cannot move right now".into();
+                    return Task::none();
+                }
+                let input = self.ui.move_input.trim().to_ascii_lowercase();
+                if !input.is_ascii() || !(input.len() == 4 || input.len() == 5) {
+                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
+                    return Task::none();
+                }
+                let from = input.get(..2).and_then(|v| v.parse::<Square>().ok());
+                let to = input.get(2..4).and_then(|v| v.parse::<Square>().ok());
+                if let (Some(from), Some(to)) = (from, to) {
+                    if input.len() == 4 && self.play().game.legal_targets(from).contains(&to) {
+                        self.ui.move_input.clear();
+                        return self.move_piece(from, to);
+                    }
+                    if input.len() == 5 {
+                        let was_over = self.play().game.is_game_over();
+                        self.sync_clock();
+                        if !was_over && self.play().game.is_game_over() {
+                            return Task::none();
+                        }
+                        if self.play().game.is_game_over() || !self.clock_allows_move() {
+                            self.ui.notice = "Start the clock before moving".into();
+                            return Task::none();
+                        }
+                        let moved = self.play().game.position.side_to_move();
+                        match self.play_mut().game.play_uci(&input) {
+                            Ok(()) => {
+                                self.clock_after_move(moved);
+                                self.ui.move_input.clear();
+                                self.play_mut().review = None;
+                                self.invalidate();
+                                self.ui.notice = format!(
+                                    "{:?} to move",
+                                    self.play().game.position.side_to_move()
+                                );
+                                return self.maybe_search();
+                            }
+                            Err(error) => self.ui.notice = error,
+                        }
+                    } else {
+                        self.ui.notice = "Illegal move".into();
+                    }
+                } else {
+                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
+                }
+            }
+            Message::FenChanged(value) => self.ui.fen_input = value,
+            Message::LoadFen => match Game::from_fen(&self.ui.fen_input) {
+                Ok(game) => {
+                    self.invalidate();
+                    let play = self.play_mut();
+                    play.clock.reset();
+                    play.game = game;
+                    play.review = None;
+                    play.last_archived_pgn = None;
+                    self.ui.notice = "FEN loaded as a new game".into();
+                    return self.maybe_search();
+                }
+                Err(error) => self.ui.notice = error,
+            },
+            Message::CopyFen => {
+                self.ui.notice = "Position FEN copied".into();
+                return iced::clipboard::write(self.game().fen());
+            }
+            Message::RequestResign | Message::RequestDraw => {
+                if self.ui.busy
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.play().review.is_some()
+                    || self.play().game.is_game_over()
+                {
+                    self.ui.notice = "Cannot end the game right now".into();
+                } else if matches!(message, Message::RequestDraw) {
+                    if self.is_local() {
+                        self.ui.confirmation = Some(Confirmation::AgreeDraw);
+                    }
+                } else {
+                    let side = if self.is_stockfish() {
+                        self.stockfish.player.side()
+                    } else {
+                        self.play().game.position.side_to_move()
+                    };
+                    self.ui.confirmation = Some(Confirmation::Resign(side));
+                }
+            }
+            Message::CancelResult => self.ui.confirmation = None,
+            Message::ConfirmResult => {
+                let Some(action) = self.ui.confirmation.take() else {
+                    return Task::none();
+                };
+                let result = match action {
+                    Confirmation::Resign(side) => self.play_mut().game.resign(side),
+                    Confirmation::AgreeDraw => self.play_mut().game.agree_draw(),
+                    Confirmation::ReplaceAnalysis => return Task::none(),
+                };
+                match result {
+                    Ok(()) => {
+                        self.local.clock.pause();
+                        self.invalidate();
+                        self.ui.notice = format!("Game over: {}", self.play().game.result());
+                    }
+                    Err(error) => self.ui.notice = error,
+                }
+            }
+            Message::ClaimRepetition => {
+                if self.ui.busy
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.play().review.is_some()
+                {
+                    self.ui.notice = "Cannot claim a draw right now".into();
+                } else {
+                    match self.play_mut().game.claim_repetition() {
+                        Ok(()) => {
+                            self.local.clock.pause();
+                            self.invalidate();
+                            self.ui.notice = "Draw claimed by threefold repetition".into();
+                        }
+                        Err(error) => self.ui.notice = error,
+                    }
+                }
+            }
+            Message::ClockPreset(preset) => {
+                if self.is_local() {
+                    self.local.clock = Clock::new(preset);
+                    self.ui.notice = "Clock reset; press Start clock to play".into();
+                }
+            }
+            Message::ClockToggle => {
+                if self.is_local() {
+                    if self.local.clock.running_side().is_some() {
+                        self.local.clock.pause();
+                        self.ui.notice = "Clock paused".into();
+                    } else if self.local.review.is_none()
+                        && !self.local.game.is_game_over()
+                        && !self.ui.busy
+                        && self
+                            .local
+                            .clock
+                            .start(self.local.game.position.side_to_move(), Instant::now())
+                    {
+                        self.ui.notice = "Clock running".into();
+                    }
+                }
+            }
+            Message::Review(ply) => {
+                if self.review_ply(ply) && self.review().is_none() {
+                    return self.maybe_search();
+                }
+            }
+            Message::Flip => self.play_mut().flipped = !self.play().flipped,
+            Message::New => {
+                self.invalidate();
+                let play = self.play_mut();
+                play.game = Game::default();
+                play.review = None;
+                play.clock.reset();
+                play.last_archived_pgn = None;
+                self.ui.notice = "New game".into();
+                return self.maybe_search();
+            }
+            Message::Reset => {
+                self.invalidate();
+                let play = self.play_mut();
+                play.game.reset();
+                play.review = None;
+                play.clock.reset();
+                play.last_archived_pgn = None;
+                self.ui.notice = "Position restarted".into();
+                return self.maybe_search();
+            }
+            Message::Undo => {
+                if self.play().review.is_some() {
+                    let target = self.play().game.moves().len().saturating_sub(1);
+                    if self.review_ply(target) && self.review().is_none() {
+                        return self.maybe_search();
+                    }
+                    return Task::none();
+                }
+                self.invalidate();
+                let had_adjudication = self.play().game.has_adjudication();
+                self.local.clock.pause();
+                self.play_mut().clock.reset();
+                self.play_mut().last_archived_pgn = None;
+                if self.play_mut().game.undo()
+                    && !had_adjudication
+                    && self.is_stockfish()
+                    && self.play().game.position.side_to_move() != self.stockfish.player.side()
+                {
+                    self.play_mut().game.undo();
+                }
+                self.ui.notice = "Move undone".into();
+                return self.maybe_search();
+            }
+            Message::Open => {
+                let generation = self.ui.generation;
+                return Task::perform(
+                    worker(|| {
+                        let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PGN", &["pgn"])
+                            .pick_file()
+                        else {
+                            return Ok(None);
+                        };
+                        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                        Game::from_pgn(&data).map(Box::new).map(Some)
+                    }),
+                    move |result| {
+                        Message::Opened(generation, result.and_then(std::convert::identity))
+                    },
+                );
+            }
+            Message::Save => {
+                let pgn = self.full_game().to_pgn();
+                let generation = self.ui.generation;
+                return Task::perform(
+                    worker(move || {
+                        let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PGN", &["pgn"])
+                            .set_file_name("game.pgn")
+                            .save_file()
+                        else {
+                            return Ok(false);
+                        };
+                        std::fs::write(path, pgn).map_err(|e| e.to_string())?;
+                        Ok(true)
+                    }),
+                    move |result| {
+                        Message::Saved(generation, result.and_then(std::convert::identity))
+                    },
+                );
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    // ----- Analysis screen -----
+
+    fn handle_analysis(&mut self, message: Message) -> Task<Message> {
+        // A pending incoming game is a prompt like any other: the board waits
+        // for Replace or Cancel before anything can change the analysis line.
+        if self.replace_pending()
+            && !matches!(
+                message,
+                Message::ConfirmResult
+                    | Message::CancelResult
+                    | Message::Panel(_)
+                    | Message::Flip
+                    | Message::MoveTextChanged(_)
+                    | Message::FenChanged(_)
+                    | Message::CopyFen
+            )
+        {
+            self.ui.notice = "Confirm or cancel the incoming game first".into();
+            return Task::none();
+        }
+        match message {
+            Message::Click(square) => {
+                if self.ui.busy
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.analysis.game.is_game_over()
+                    || self.analysis.review.is_some()
+                {
+                    return Task::none();
+                }
+                if let Some(from) = self.ui.selected.filter(|from| *from != square) {
+                    return self.move_piece(from, square);
+                }
+                self.ui.selected = (self.analysis.game.position.color_on(square)
+                    == Some(self.analysis.game.position.side_to_move()))
+                .then_some(square);
+            }
+            Message::Drag(from, to) => return self.move_piece(from, to),
+            Message::Promote(promotion) => {
+                if let Some((from, to)) = self.ui.pending_promotion.take() {
+                    return self.finish_move(from, to, promotion.role());
+                }
+            }
+            Message::CancelPromotion => {
+                self.ui.pending_promotion = None;
+                self.ui.selected = None;
+                self.ui.notice = "Promotion cancelled".into();
+            }
+            Message::Panel(tab) => self.ui.panel_tab = tab,
+            Message::Flip => self.analysis.flipped = !self.analysis.flipped,
+            Message::Depth(depth) => {
+                if !(1..=32).contains(&depth) || self.analysis.depth == depth {
+                    return Task::none();
+                }
+                self.analysis.depth = depth;
+                // A review computed at another depth no longer describes this screen.
+                self.analysis.report = None;
+                self.ui.cancel_tasks();
+                return self.maybe_search();
+            }
+            Message::Analyze => {
+                self.invalidate();
+                return self.search();
+            }
+            Message::AnalyzeGame => return self.analyze_game(),
+            Message::CancelAnalysis => {
+                self.invalidate();
+                self.ui.notice = "Analysis cancelled".into();
+            }
+            Message::ReportMove(index) => {
+                let Some(entry) = self
+                    .analysis
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.moves.get(index))
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                if index > self.analysis.full_game().moves().len() {
+                    // Defensive: a review that does not fit the line on the board is stale.
+                    self.analysis.report = None;
+                    self.ui.notice =
+                        "Game review no longer matches the board; run Analyze entire game again"
+                            .into();
+                    return Task::none();
+                }
+                if !self.review_ply(index) {
+                    return Task::none();
+                }
+                self.ui.hint = Some(entry.before);
+                self.ui.notice = format!(
+                    "{}: {}. Best move shown on the board.",
+                    entry.label, entry.classification
+                );
+            }
+            Message::Review(ply) => {
+                if self.review_ply(ply) && self.review().is_none() {
+                    return self.maybe_search();
+                }
+            }
+            Message::New => {
+                self.invalidate();
+                self.analysis.game = Game::default();
+                self.analysis.review = None;
+                self.analysis.report = None;
+                self.ui.notice = "New game".into();
+                return self.maybe_search();
+            }
+            Message::Reset => {
+                self.invalidate();
+                self.analysis.game.reset();
+                self.analysis.review = None;
+                self.analysis.report = None;
+                self.ui.notice = "Position restarted".into();
+                return self.maybe_search();
+            }
+            Message::Undo => {
+                if self.analysis.review.is_some() {
+                    let target = self.analysis.game.moves().len().saturating_sub(1);
+                    if self.review_ply(target) && self.review().is_none() {
+                        return self.maybe_search();
+                    }
+                    return Task::none();
+                }
+                self.invalidate();
+                self.analysis.report = None;
+                self.analysis.game.undo();
+                self.ui.notice = "Move undone".into();
+                return self.maybe_search();
+            }
+            Message::MoveTextChanged(value) => self.ui.move_input = value,
+            Message::SubmitMove => {
+                if self.ui.busy
+                    || self.ui.pending_promotion.is_some()
+                    || self.ui.confirmation.is_some()
+                    || self.analysis.review.is_some()
+                    || self.analysis.game.is_game_over()
+                {
+                    self.ui.notice = "Cannot move right now".into();
+                    return Task::none();
+                }
+                let input = self.ui.move_input.trim().to_ascii_lowercase();
+                if !input.is_ascii() || !(input.len() == 4 || input.len() == 5) {
+                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
+                    return Task::none();
+                }
+                let from = input.get(..2).and_then(|v| v.parse::<Square>().ok());
+                let to = input.get(2..4).and_then(|v| v.parse::<Square>().ok());
+                if let (Some(from), Some(to)) = (from, to) {
+                    if input.len() == 4 && self.analysis.game.legal_targets(from).contains(&to) {
+                        self.ui.move_input.clear();
+                        return self.move_piece(from, to);
+                    }
+                    if input.len() == 5 {
+                        match self.analysis.game.play_uci(&input) {
+                            Ok(()) => {
+                                self.ui.move_input.clear();
+                                self.analysis.review = None;
+                                self.analysis.report = None;
+                                self.invalidate();
+                                self.ui.notice = format!(
+                                    "{:?} to move",
+                                    self.analysis.game.position.side_to_move()
+                                );
+                                return self.maybe_search();
+                            }
+                            Err(error) => self.ui.notice = error,
+                        }
+                    } else {
+                        self.ui.notice = "Illegal move".into();
+                    }
+                } else {
+                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
+                }
+            }
+            Message::FenChanged(value) => self.ui.fen_input = value,
+            Message::LoadFen => match Game::from_fen(&self.ui.fen_input) {
+                Ok(game) => {
+                    self.invalidate();
+                    self.analysis.game = game;
+                    self.analysis.review = None;
+                    self.analysis.report = None;
+                    self.ui.notice = "FEN loaded as a new game".into();
+                    return self.maybe_search();
+                }
+                Err(error) => self.ui.notice = error,
+            },
+            Message::CopyFen => {
+                self.ui.notice = "Position FEN copied".into();
+                return iced::clipboard::write(self.analysis.game.fen());
+            }
+            Message::ConfirmResult => {
+                if let Some(Confirmation::ReplaceAnalysis) = self.ui.confirmation.take() {
+                    if let Some(pending) = self.pending_replace.take() {
+                        self.apply_copy_to_analysis(pending.game, pending.flipped);
+                    }
+                }
+            }
+            Message::CancelResult => {
+                self.ui.confirmation = None;
+                self.pending_replace = None;
+            }
+            Message::Open => {
+                let generation = self.ui.generation;
+                return Task::perform(
+                    worker(|| {
+                        let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PGN", &["pgn"])
+                            .pick_file()
+                        else {
+                            return Ok(None);
+                        };
+                        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                        Game::from_pgn(&data).map(Box::new).map(Some)
+                    }),
+                    move |result| {
+                        Message::Opened(generation, result.and_then(std::convert::identity))
+                    },
+                );
+            }
+            Message::Save => {
+                let pgn = self.analysis.full_game().to_pgn();
+                let generation = self.ui.generation;
+                return Task::perform(
+                    worker(move || {
+                        let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PGN", &["pgn"])
+                            .set_file_name("game.pgn")
+                            .save_file()
+                        else {
+                            return Ok(false);
+                        };
+                        std::fs::write(path, pgn).map_err(|e| e.to_string())?;
+                        Ok(true)
+                    }),
+                    move |result| {
+                        Message::Saved(generation, result.and_then(std::convert::identity))
+                    },
+                );
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+}
+// ----- visual language: shared palette helpers and screen accents -----
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    }
+}
+fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
+}
+/// Dark text colour placed on a filled accent surface.
+fn on_accent() -> Color {
+    Color::from_rgb8(15, 22, 19)
+}
+/// Tint used for secondary text on dark cards and inactive nav labels.
+fn soft_text() -> Color {
+    Color::from_rgb8(214, 221, 215)
+}
+
+/// Filled accent when active; ghost button tinted by the screen accent otherwise.
+fn screen_button_style(
+    _theme: &Theme,
+    status: button::Status,
+    accent: Color,
+    active: bool,
+) -> button::Style {
+    if active {
+        let background = match status {
+            button::Status::Hovered => mix(accent, Color::WHITE, 0.14),
+            button::Status::Pressed => mix(accent, Color::BLACK, 0.10),
+            _ => accent,
+        };
+        button::Style {
+            background: Some(background.into()),
+            text_color: on_accent(),
+            border: iced::border::rounded(9).width(1).color(background),
+            ..button::Style::default()
+        }
+    } else {
+        let (background, border): (Option<iced::Background>, Color) = match status {
+            button::Status::Hovered => (
+                Some(with_alpha(accent, 0.16).into()),
+                with_alpha(accent, 0.65),
+            ),
+            button::Status::Pressed => (Some(with_alpha(accent, 0.26).into()), accent),
+            button::Status::Disabled => (None, Color::from_rgb8(44, 54, 52)),
+            button::Status::Active => (None, Color::from_rgb8(44, 54, 52)),
+        };
+        button::Style {
+            background,
+            text_color: soft_text(),
+            border: iced::border::rounded(9).width(1).color(border),
+            ..button::Style::default()
+        }
+    }
+}
+
+fn hero_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Color::from_rgb8(25, 32, 32).into()),
+        border: iced::border::rounded(12)
+            .width(1)
+            .color(with_alpha(accent, 0.42)),
+        ..container::Style::default()
+    }
+}
+
+fn badge_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(accent.into()),
+        border: iced::border::rounded(10),
+        ..container::Style::default()
+    }
+}
+
+fn pill_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(with_alpha(accent, 0.14).into()),
+        border: iced::border::rounded(14)
+            .width(1)
+            .color(with_alpha(accent, 0.55)),
+        ..container::Style::default()
+    }
+}
+
+fn panel_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Color::from_rgb8(26, 33, 33).into()),
+        border: iced::border::rounded(12)
+            .width(1)
+            .color(with_alpha(accent, 0.30)),
+        ..container::Style::default()
+    }
+}
+
+fn prompt_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(with_alpha(accent, 0.10).into()),
+        border: iced::border::rounded(9)
+            .width(1)
+            .color(with_alpha(accent, 0.60)),
+        ..container::Style::default()
+    }
+}
+
+fn board_size(size: Size, compact: bool) -> f32 {
+    if compact {
+        (size.width - 48.0).min((size.height - 220.0).max(220.0))
+    } else {
+        (size.width - 434.0).min(size.height - 232.0)
+    }
+    .max(80.0)
+}
+
+impl App {
+    /// One-line description of the active screen, shown under its title.
+    fn screen_purpose(&self) -> String {
+        match self.screen {
+            Screen::Stockfish => format!(
+                "Engine opponent · depth {} · you play {}",
+                self.stockfish.depth, self.stockfish.player
+            ),
+            Screen::Local => {
+                if self.local.clock.enabled() {
+                    format!(
+                        "Two players, one board · clock {}",
+                        self.local.clock.preset()
+                    )
+                } else {
+                    "Two players, one board · no clock".into()
+                }
+            }
+            Screen::Analysis => {
+                "Sandbox board and game review — your Play games stay untouched".into()
+            }
+            Screen::Library => match self.library_tab {
+                LibraryTab::History => "Completed games and saved sessions on this device".into(),
+                LibraryTab::Settings => "Appearance and updates, applied to every screen".into(),
+            },
+        }
+    }
+    /// Text of the status pill in the hero strip.
+    fn pill_text(&self) -> String {
+        match self.screen {
+            Screen::Library => self
+                .pending_resume
+                .map(|_| "Confirm resume".to_owned())
+                .unwrap_or_else(|| {
+                    match self.library_tab {
+                        LibraryTab::History => "History",
+                        LibraryTab::Settings => "Settings",
+                    }
+                    .to_owned()
+                }),
+            Screen::Analysis if self.live_status().is_none() && self.analysis.report.is_some() => {
+                "Review ready".into()
+            }
+            _ => self.live_status().unwrap_or_else(|| "Ready".into()),
         }
     }
 
-    // ----- layout -----
+    // ----- shared chrome: app bar, identity hero, panel pieces -----
 
-    fn layout(&self, id: window::Id, size: Size) -> Element<'_, Message> {
-        match self.windows.get(&id) {
-            Some(WindowState::Stockfish(w)) | Some(WindowState::Local(w)) => {
-                self.play_layout(id, w, size)
-            }
-            Some(WindowState::Analysis(w)) => self.analysis_layout(id, w, size),
-            Some(WindowState::Library(w)) => self.library_layout(id, w, size),
-            None => container(text("This window is closing.").size(16))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into(),
-        }
-    }
-
-    fn play_layout<'a>(
-        &'a self,
-        id: window::Id,
-        w: &'a PlayWindow,
-        size: Size,
-    ) -> Element<'a, Message> {
-        let msg = move |m: WindowMessage| Message::Window(id, m);
-        let compact = size.width < 900.0 || size.height < 700.0;
-        let board_size = if compact {
-            (size.width - 48.0).min((size.height - 150.0).max(220.0))
+    fn app_bar(&self, compact: bool) -> Element<'static, Message> {
+        let brand: Element<'static, Message> = if compact {
+            iced::widget::space().width(Length::Fill).into()
         } else {
-            (size.width - 430.0).min(size.height - 180.0)
+            column![
+                text("FERRUM").size(19),
+                text("CHESS STUDIO").size(10).color(muted())
+            ]
+            .width(Length::Fill)
+            .into()
+        };
+        let padding = if compact { [6, 8] } else { [7, 11] };
+        let mut bar = row![brand].spacing(6).align_y(iced::Alignment::Center);
+        for screen in Screen::ALL {
+            let active = self.screen == screen;
+            let accent = screen.accent();
+            let symbol_color = if active { on_accent() } else { accent };
+            let label_color = if active { on_accent() } else { soft_text() };
+            let entry = button(
+                row![
+                    text(screen.symbol())
+                        .font(SYMBOL_FONT)
+                        .size(15)
+                        .color(symbol_color),
+                    text(screen.title()).size(13).color(label_color),
+                ]
+                .spacing(7)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(Message::Navigate(screen))
+            .style(move |theme, status| screen_button_style(theme, status, accent, active))
+            .padding(padding);
+            bar = bar.push(entry);
         }
-        .max(80.0);
-        let is_local = w.is_local();
-        let header = nav_bar(w.kind, compact);
+        bar.into()
+    }
 
-        let board = Canvas::new(Board::new(id, &w.game, &w.ui, w.flipped, &self.preferences))
-            .width(board_size)
-            .height(board_size);
-        let board: Element<'_, Message> = if w.ui.pending_promotion.is_some() {
-            let side = w.game.position.side_to_move();
-            let choice = move |label, kind: Promotion| {
+    fn hero(&self) -> Element<'_, Message> {
+        let screen = self.screen;
+        let accent = screen.accent();
+        container(
+            row![
+                container(
+                    text(screen.symbol())
+                        .font(SYMBOL_FONT)
+                        .size(24)
+                        .color(on_accent())
+                )
+                .center_x(Length::Fixed(44.0))
+                .center_y(Length::Fixed(44.0))
+                .style(badge_style(accent)),
+                column![
+                    text(screen.title()).size(21),
+                    text(self.screen_purpose()).size(12.5).color(muted()),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                container(
+                    text(self.pill_text())
+                        .size(11.5)
+                        .color(mix(accent, Color::WHITE, 0.22))
+                )
+                .padding([5, 11])
+                .style(pill_style(accent)),
+            ]
+            .spacing(14)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(hero_style(accent))
+        .into()
+    }
+
+    /// Filled button in the active screen's accent colour.
+    fn accent_action(&self, label: &'static str, message: Message) -> Element<'static, Message> {
+        let accent = self.screen.accent();
+        button(text(label).size(13.5).color(on_accent()))
+            .on_press(message)
+            .style(move |theme, status| screen_button_style(theme, status, accent, true))
+            .padding([6, 13])
+            .into()
+    }
+
+    fn panel_tab_button(&self, label: &'static str, tab: PanelTab) -> Element<'static, Message> {
+        let active = self.ui.panel_tab == tab;
+        let accent = self.screen.accent();
+        button(
+            text(label)
+                .size(13)
+                .color(if active { on_accent() } else { soft_text() }),
+        )
+        .on_press(Message::Panel(tab))
+        .style(move |theme, status| screen_button_style(theme, status, accent, active))
+        .padding([6, 11])
+        .into()
+    }
+
+    /// Panel header: the screen's symbol and title in its accent colour, so the
+    /// right-hand panel reads as part of the screen rather than a shared sidebar.
+    fn panel_head(&self) -> Element<'static, Message> {
+        let screen = self.screen;
+        let accent = screen.accent();
+        row![
+            text(screen.symbol())
+                .font(SYMBOL_FONT)
+                .size(15)
+                .color(accent),
+            text(screen.title()).size(13).color(accent),
+        ]
+        .spacing(7)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    fn notice_card(&self) -> Element<'_, Message> {
+        container(text(&self.ui.notice).size(12.5))
+            .padding([9, 11])
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+    }
+
+    /// Board canvas (with the promotion overlay) and the two player rows.
+    fn board_with_players(
+        &self,
+        board_size: f32,
+        top_role: (&'static str, Color),
+        bottom_role: (&'static str, Color),
+    ) -> Element<'_, Message> {
+        let top_side = if self.flipped() {
+            Side::White
+        } else {
+            Side::Black
+        };
+        let bottom_side = !top_side;
+        let board = Canvas::new(Board::new(
+            self.game(),
+            &self.ui,
+            self.flipped(),
+            &self.preferences,
+        ))
+        .width(board_size)
+        .height(board_size);
+        let board: Element<'_, Message> = if self.ui.pending_promotion.is_some() {
+            let side = self.game().position.side_to_move();
+            let choice = |label, kind: Promotion| {
                 button(
                     column![
                         svg::Svg::new(
@@ -1278,7 +2193,7 @@ impl App {
                 )
                 .style(button::secondary)
                 .padding(6)
-                .on_press(msg(WindowMessage::Promote(kind)))
+                .on_press(Message::Promote(kind))
             };
             let dialog = container(
                 column![
@@ -1291,7 +2206,7 @@ impl App {
                     ]
                     .spacing(4),
                     button("Cancel")
-                        .on_press(msg(WindowMessage::CancelPromotion))
+                        .on_press(Message::CancelPromotion)
                         .style(button::text),
                 ]
                 .spacing(10),
@@ -1306,103 +2221,216 @@ impl App {
         } else {
             board.into()
         };
-        let top_side = if w.flipped { Side::White } else { Side::Black };
-        let bottom_side = !top_side;
-        let side_label = |side: Side| -> &'static str {
-            if is_local {
-                "Local player"
-            } else if w.player.side() == side {
-                "You"
-            } else {
-                "Stockfish"
-            }
-        };
-        let player_row = |side: Side| {
+        let row_for = |side: Side, (role, color): (&'static str, Color)| {
             row![
-                text(format!("{side:?}")).size(16),
-                text("  •  ").color(muted()),
-                text(side_label(side)).size(13).color(muted()),
+                text(format!("{side:?}")).size(15),
+                text("  ·  ").color(muted()),
+                text(role).size(13).color(color),
                 iced::widget::space().width(Length::Fill),
-                text(if is_local && w.clock.enabled() {
-                    w.clock.formatted(side)
-                } else {
-                    String::new()
-                })
+                text(
+                    if self.screen == Screen::Local && self.local.clock.enabled() {
+                        self.local.clock.formatted(side)
+                    } else {
+                        String::new()
+                    }
+                )
                 .size(18),
             ]
             .width(Length::Fill)
             .align_y(iced::Alignment::Center)
         };
-        let board_area = column![player_row(top_side), board, player_row(bottom_side)]
-            .spacing(8)
-            .width(board_size);
+        column![
+            row_for(top_side, top_role),
+            board,
+            row_for(bottom_side, bottom_role)
+        ]
+        .spacing(8)
+        .width(board_size)
+        .into()
+    }
 
-        let current_ply = w.game.moves().len();
-        let moves = w.full_game().numbered_moves();
-        let total_moves = moves.len();
-        let status = if w.ui.busy {
-            "ENGINE THINKING"
-        } else if w.review.is_some() {
-            "REVIEW"
-        } else if w.game.is_game_over() {
-            "GAME OVER"
+    fn move_list(&self, current_ply: usize) -> Element<'_, Message> {
+        let moves = self.full_game().numbered_moves();
+        if moves.is_empty() {
+            text("Moves will appear here.")
+                .size(13)
+                .color(muted())
+                .into()
         } else {
-            "READY"
-        };
-        let heading = if is_local {
-            "Local game"
+            column(moves.into_iter().enumerate().map(|(i, label)| {
+                button(text(label).size(13.5).width(Length::Fill))
+                    .style(if current_ply == i + 1 {
+                        button::secondary
+                    } else {
+                        button::text
+                    })
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .on_press(Message::Review(i + 1))
+                    .into()
+            }))
+            .spacing(2)
+            .into()
+        }
+    }
+
+    fn position_tab(&self) -> Element<'_, Message> {
+        column![
+            text("ENTER A MOVE").size(11).color(muted()),
+            row![
+                text_input("e2e4", &self.ui.move_input)
+                    .on_input(Message::MoveTextChanged)
+                    .on_submit(Message::SubmitMove)
+                    .width(Length::Fill),
+                button("Move")
+                    .on_press(Message::SubmitMove)
+                    .style(button::secondary)
+            ]
+            .spacing(6),
+            text("POSITION FEN").size(11).color(muted()),
+            text_input("Paste FEN", &self.ui.fen_input)
+                .on_input(Message::FenChanged)
+                .on_submit(Message::LoadFen),
+            row![
+                button("Load FEN")
+                    .on_press(Message::LoadFen)
+                    .style(button::secondary),
+                button("Copy FEN")
+                    .on_press(Message::CopyFen)
+                    .style(button::secondary)
+            ]
+            .spacing(6),
+            row![
+                button("Open PGN")
+                    .on_press(Message::Open)
+                    .style(button::secondary),
+                button("Save PGN")
+                    .on_press(Message::Save)
+                    .style(button::secondary)
+            ]
+            .spacing(6),
+            button("Restart position")
+                .on_press(Message::Reset)
+                .style(button::text),
+        ]
+        .spacing(10)
+        .into()
+    }
+
+    /// Frame the screen content: board + accented panel side by side, or a
+    /// single scrolling column on small windows.
+    fn frame<'a>(
+        &self,
+        board_area: Element<'a, Message>,
+        panel: Element<'a, Message>,
+        compact: bool,
+    ) -> Element<'a, Message> {
+        if compact {
+            scrollable(column![container(board_area).center_x(Length::Fill), panel].spacing(14))
+                .height(Length::Fill)
+                .into()
         } else {
-            "Play Stockfish"
+            row![
+                container(board_area)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                panel
+            ]
+            .spacing(18)
+            .height(Length::Fill)
+            .into()
+        }
+    }
+
+    fn board_panel<'a>(
+        &'a self,
+        accent: Color,
+        tabs: Element<'a, Message>,
+        extra: Option<Element<'a, Message>>,
+        body: Element<'a, Message>,
+        compact: bool,
+    ) -> Element<'a, Message> {
+        let mut content = column![self.panel_head(), tabs, self.notice_card()].spacing(10);
+        if let Some(extra) = extra {
+            content = content.push(extra);
+        }
+        content = content.push(body);
+        container(content.width(Length::Fill).height(if compact {
+            Length::Shrink
+        } else {
+            Length::Fill
+        }))
+        .padding(14)
+        .width(if compact {
+            Length::Fill
+        } else {
+            Length::Fixed(340.0)
+        })
+        .height(if compact {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
+        .style(panel_style(accent))
+        .into()
+    }
+
+    // ----- top-level layout -----
+
+    fn layout(&self, size: Size) -> Element<'_, Message> {
+        let compact = size.width < 980.0 || size.height < 720.0;
+        let header = self.app_bar(compact);
+        let hero = self.hero();
+        let content: Element<'_, Message> = match self.screen {
+            Screen::Stockfish | Screen::Local => self.play_body(size, compact),
+            Screen::Analysis => self.analysis_body(size, compact),
+            Screen::Library => self.library_body(size, compact),
         };
-        let tab = move |label: &'static str, value| {
-            button(text(label).size(13))
-                .on_press(msg(WindowMessage::Panel(value)))
-                .style(if w.ui.panel_tab == value {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .padding([7, 9])
+        container(
+            column![header, hero, content]
+                .spacing(12)
+                .height(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    // ----- Play vs Stockfish / Local game screen -----
+
+    fn play_body(&self, size: Size, compact: bool) -> Element<'_, Message> {
+        let accent = self.screen.accent();
+        let is_local = self.is_local();
+        let top = if self.flipped() {
+            Side::White
+        } else {
+            Side::Black
         };
+        let role = |side: Side| -> (&'static str, Color) {
+            if is_local {
+                ("Local player", accent)
+            } else if self.stockfish.player.side() == side {
+                ("You", accent)
+            } else {
+                ("Stockfish", accent)
+            }
+        };
+        let board_area = self.board_with_players(board_size(size, compact), role(top), role(!top));
+
+        let current_ply = self.play().game.moves().len();
+        let total_moves = self.play().full_game().moves().len();
         let tabs = row![
-            tab("Moves", PanelTab::Moves),
-            tab("Game", PanelTab::Actions),
-            tab("Position", PanelTab::Position)
+            self.panel_tab_button("Moves", PanelTab::Moves),
+            self.panel_tab_button("Game", PanelTab::Actions),
+            self.panel_tab_button("Position", PanelTab::Position),
         ]
         .spacing(5);
-        let status_card = container(
-            column![
-                text(status).size(11).color(accent()),
-                text(&w.ui.notice).size(13)
-            ]
-            .spacing(5),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .style(card_style);
-        let body: Element<'_, Message> = match w.ui.panel_tab {
+        let body: Element<'_, Message> = match self.ui.panel_tab {
             PanelTab::Moves => {
-                let move_list: Element<'_, Message> = if moves.is_empty() {
-                    text("Moves will appear here.")
-                        .size(13)
-                        .color(muted())
-                        .into()
-                } else {
-                    column(moves.into_iter().enumerate().map(|(i, label)| {
-                        button(text(label).size(14).width(Length::Fill))
-                            .style(if current_ply == i + 1 {
-                                button::secondary
-                            } else {
-                                button::text
-                            })
-                            .padding([4, 8])
-                            .width(Length::Fill)
-                            .on_press(msg(WindowMessage::Review(i + 1)))
-                            .into()
-                    }))
-                    .spacing(2)
-                    .into()
-                };
+                let list = self.move_list(current_ply);
                 let move_height = if compact {
                     Length::Fixed(150.0)
                 } else {
@@ -1410,29 +2438,27 @@ impl App {
                 };
                 column![
                     row![
-                        button("New").on_press(msg(WindowMessage::New)),
+                        self.accent_action("New", Message::New),
                         button("Undo")
-                            .on_press(msg(WindowMessage::Undo))
+                            .on_press(Message::Undo)
                             .style(button::secondary),
                         button("Flip")
-                            .on_press(msg(WindowMessage::Flip))
+                            .on_press(Message::Flip)
                             .style(button::secondary)
                     ]
                     .spacing(6),
                     row![
                         button("|<")
-                            .on_press(msg(WindowMessage::Review(0)))
+                            .on_press(Message::Review(0))
                             .style(button::secondary),
                         button("<")
-                            .on_press(msg(WindowMessage::Review(current_ply.saturating_sub(1))))
+                            .on_press(Message::Review(current_ply.saturating_sub(1)))
                             .style(button::secondary),
                         button(">")
-                            .on_press(msg(WindowMessage::Review(
-                                (current_ply + 1).min(total_moves)
-                            )))
+                            .on_press(Message::Review((current_ply + 1).min(total_moves)))
                             .style(button::secondary),
                         button(">|")
-                            .on_press(msg(WindowMessage::Review(total_moves)))
+                            .on_press(Message::Review(total_moves))
                             .style(button::secondary),
                         text(format!("{current_ply} / {total_moves}"))
                             .size(12)
@@ -1440,17 +2466,17 @@ impl App {
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
-                    container(scrollable(move_list).height(move_height))
+                    container(scrollable(list).height(move_height))
                         .padding(8)
                         .width(Length::Fill)
                         .height(move_height)
                         .style(card_style),
                     row![
                         button("Copy game to Analysis")
-                            .on_press(msg(WindowMessage::CopyToAnalysis))
+                            .on_press(Message::CopyToAnalysis)
                             .style(button::secondary),
                         button("Save progress")
-                            .on_press(msg(WindowMessage::SaveSession))
+                            .on_press(Message::SaveSession)
                             .style(button::secondary)
                     ]
                     .spacing(6),
@@ -1464,9 +2490,10 @@ impl App {
                 .into()
             }
             PanelTab::Actions => {
-                let confirmation =
-                    w.ui.confirmation
-                        .filter(|c| !matches!(c, Confirmation::ReplaceAnalysis));
+                let confirmation = self
+                    .ui
+                    .confirmation
+                    .filter(|c| !matches!(c, Confirmation::ReplaceAnalysis));
                 let result_controls: Element<'_, Message> = if let Some(confirmation) = confirmation
                 {
                     let label = match confirmation {
@@ -1474,43 +2501,48 @@ impl App {
                         Confirmation::AgreeDraw => "Confirm both players agree to a draw?".into(),
                         Confirmation::ReplaceAnalysis => unreachable!(),
                     };
-                    column![
-                        text(label).size(13),
-                        row![
-                            button("Confirm").on_press(msg(WindowMessage::ConfirmResult)),
-                            button("Cancel")
-                                .on_press(msg(WindowMessage::CancelResult))
-                                .style(button::secondary)
+                    container(
+                        column![
+                            text(label).size(13),
+                            row![
+                                self.accent_action("Confirm", Message::ConfirmResult),
+                                button("Cancel")
+                                    .on_press(Message::CancelResult)
+                                    .style(button::secondary),
+                            ]
+                            .spacing(6)
                         ]
-                        .spacing(6)
-                    ]
-                    .spacing(6)
+                        .spacing(8),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(prompt_style(accent))
                     .into()
-                } else if w.review.is_some() {
+                } else if self.play().review.is_some() {
                     text("Return to the latest move to play.")
                         .size(12)
                         .color(muted())
                         .into()
                 } else {
                     let mut controls = iced::widget::Column::new().spacing(6);
-                    if !w.game.is_game_over() {
+                    if !self.play().game.is_game_over() {
                         controls = controls.push(
                             button("Resign")
-                                .on_press(msg(WindowMessage::RequestResign))
+                                .on_press(Message::RequestResign)
                                 .style(button::secondary),
                         );
                     }
-                    if is_local && !w.game.is_game_over() {
+                    if is_local && !self.play().game.is_game_over() {
                         controls = controls.push(
                             button("Agree draw")
-                                .on_press(msg(WindowMessage::RequestDraw))
+                                .on_press(Message::RequestDraw)
                                 .style(button::secondary),
                         );
                     }
-                    if w.game.can_claim_repetition() {
+                    if self.play().game.can_claim_repetition() {
                         controls = controls.push(
                             button("Claim threefold draw")
-                                .on_press(msg(WindowMessage::ClaimRepetition))
+                                .on_press(Message::ClaimRepetition)
                                 .style(button::secondary),
                         );
                     }
@@ -1528,20 +2560,20 @@ impl App {
                                     ClockPreset::Ten,
                                     ClockPreset::FifteenPlusTen
                                 ],
-                                Some(w.clock.preset()),
-                                move |preset| msg(WindowMessage::ClockPreset(preset))
+                                Some(self.local.clock.preset()),
+                                Message::ClockPreset
                             )
                             .width(Length::Fill),
-                            button(if w.clock.running_side().is_some() {
+                            button(if self.local.clock.running_side().is_some() {
                                 "Pause"
                             } else {
                                 "Start"
                             })
-                            .on_press(msg(WindowMessage::ClockToggle))
+                            .on_press(Message::ClockToggle)
                             .style(button::secondary)
                         ]
                         .spacing(6),
-                        text("Changing the preset or undoing resets both clocks.")
+                        text("Switching screens pauses the clock. Changing the preset or undoing resets both clocks.")
                             .size(11)
                             .color(muted())
                     ]
@@ -1550,243 +2582,69 @@ impl App {
                 } else {
                     let mut section = iced::widget::Column::new().spacing(6);
                     section = section.push(text("PLAY AS").size(11).color(muted()));
-                    if w.is_unstarted() {
+                    if self.stockfish.is_unstarted() {
                         section = section.push(
                             pick_list(
                                 [Player::White, Player::Black],
-                                Some(w.player),
-                                move |player| msg(WindowMessage::Player(player)),
+                                Some(self.stockfish.player),
+                                Message::Player,
                             )
                             .width(Length::Fill),
                         );
                     } else {
                         section = section.push(
-                            text(format!("You play {} · press New to change sides", w.player))
-                                .size(12),
+                            text(format!(
+                                "You play {} · press New to change sides",
+                                self.stockfish.player
+                            ))
+                            .size(12),
                         );
                     }
                     section = section
                         .push(text("ENGINE DEPTH").size(11).color(muted()))
                         .push(
-                            pick_list(DEPTH_OPTIONS, Some(w.depth), move |depth| {
-                                msg(WindowMessage::Depth(depth))
-                            })
-                            .width(Length::Fill),
+                            pick_list(DEPTH_OPTIONS, Some(self.stockfish.depth), Message::Depth)
+                                .width(Length::Fill),
                         );
                     section.into()
                 };
                 column![clock_or_engine, result_controls].spacing(10).into()
             }
-            PanelTab::Position => column![
-                text("ENTER A MOVE").size(11).color(muted()),
-                row![
-                    text_input("e2e4", &w.ui.move_input)
-                        .on_input(move |value| msg(WindowMessage::MoveTextChanged(value)))
-                        .on_submit(msg(WindowMessage::SubmitMove))
-                        .width(Length::Fill),
-                    button("Move")
-                        .on_press(msg(WindowMessage::SubmitMove))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                text("POSITION FEN").size(11).color(muted()),
-                text_input("Paste FEN", &w.ui.fen_input)
-                    .on_input(move |value| msg(WindowMessage::FenChanged(value)))
-                    .on_submit(msg(WindowMessage::LoadFen)),
-                row![
-                    button("Load FEN")
-                        .on_press(msg(WindowMessage::LoadFen))
-                        .style(button::secondary),
-                    button("Copy FEN")
-                        .on_press(msg(WindowMessage::CopyFen))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                row![
-                    button("Open PGN")
-                        .on_press(msg(WindowMessage::Open))
-                        .style(button::secondary),
-                    button("Save PGN")
-                        .on_press(msg(WindowMessage::Save))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                button("Restart position")
-                    .on_press(msg(WindowMessage::Reset))
-                    .style(button::text),
-            ]
-            .spacing(10)
-            .into(),
+            PanelTab::Position => self.position_tab(),
         };
-        let panel = column![
-            text(heading).size(23),
-            status_card,
-            text(self.archive_error.as_deref().unwrap_or(""))
-                .size(12)
-                .color(Color::from_rgb8(235, 145, 140)),
-            tabs,
-            body
-        ]
-        .spacing(10)
-        .width(Length::Fill)
-        .height(if compact {
-            Length::Shrink
-        } else {
-            Length::Fill
-        });
-        let content: Element<'_, Message> = if compact {
-            scrollable(column![container(board_area).center_x(Length::Fill), panel].spacing(18))
-                .height(Length::Fill)
-                .into()
-        } else {
-            row![
-                container(board_area)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                container(panel).width(340).height(Length::Fill)
-            ]
-            .spacing(20)
-            .height(Length::Fill)
-            .into()
-        };
-        container(column![header, content].spacing(16).padding(20))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let panel = self.board_panel(accent, tabs.into(), None, body, compact);
+        self.frame(board_area, panel, compact)
     }
 
-    fn analysis_layout<'a>(
-        &'a self,
-        id: window::Id,
-        w: &'a AnalysisWindow,
-        size: Size,
-    ) -> Element<'a, Message> {
-        let msg = move |m: WindowMessage| Message::Window(id, m);
-        let compact = size.width < 900.0 || size.height < 700.0;
-        let board_size = if compact {
-            (size.width - 48.0).min((size.height - 150.0).max(220.0))
-        } else {
-            (size.width - 430.0).min(size.height - 180.0)
-        }
-        .max(80.0);
-        let header = nav_bar(WindowKind::Analysis, compact);
+    // ----- Analysis screen -----
 
-        let board = Canvas::new(Board::new(id, &w.game, &w.ui, w.flipped, &self.preferences))
-            .width(board_size)
-            .height(board_size);
-        let board: Element<'_, Message> = if w.ui.pending_promotion.is_some() {
-            let side = w.game.position.side_to_move();
-            let choice = move |label, kind: Promotion| {
-                button(
-                    column![
-                        svg::Svg::new(
-                            piece_handle(self.preferences.pieces, side, kind.role()).clone()
-                        )
-                        .width(42)
-                        .height(42),
-                        text(label).size(12),
-                    ]
-                    .align_x(iced::Alignment::Center)
-                    .spacing(3),
-                )
-                .style(button::secondary)
-                .padding(6)
-                .on_press(msg(WindowMessage::Promote(kind)))
-            };
-            let dialog = container(
-                column![
-                    text("CHOOSE PROMOTION").size(13).color(accent()),
-                    row![
-                        choice("Queen", Promotion::Queen),
-                        choice("Rook", Promotion::Rook),
-                        choice("Bishop", Promotion::Bishop),
-                        choice("Knight", Promotion::Knight)
-                    ]
-                    .spacing(4),
-                    button("Cancel")
-                        .on_press(msg(WindowMessage::CancelPromotion))
-                        .style(button::text),
-                ]
-                .spacing(10),
-            )
-            .padding(16)
-            .style(card_style);
-            iced::widget::stack![
-                board,
-                container(dialog).center_x(board_size).center_y(board_size)
-            ]
-            .into()
-        } else {
-            board.into()
-        };
-        let top_side = if w.flipped { Side::White } else { Side::Black };
-        let bottom_side = !top_side;
-        let player_row = |side: Side| {
-            row![
-                text(format!("{side:?}")).size(16),
-                text("  •  ").color(muted()),
-                text("Analysis").size(13).color(muted()),
-                iced::widget::space().width(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .align_y(iced::Alignment::Center)
-        };
-        let board_area = column![player_row(top_side), board, player_row(bottom_side)]
-            .spacing(8)
-            .width(board_size);
-
-        let current_ply = w.game.moves().len();
-        let moves = w.full_game().numbered_moves();
-        let total_moves = moves.len();
-        let status = if w.ui.busy {
-            "ENGINE THINKING"
-        } else if w.review.is_some() {
-            "REVIEW"
-        } else if w.game.is_game_over() {
-            "GAME OVER"
-        } else {
-            "READY"
-        };
-        let tab = move |label: &'static str, value| {
-            button(text(label).size(13))
-                .on_press(msg(WindowMessage::Panel(value)))
-                .style(if w.ui.panel_tab == value {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .padding([7, 9])
-        };
+    fn analysis_body(&self, size: Size, compact: bool) -> Element<'_, Message> {
+        let accent = self.screen.accent();
+        let board_area = self.board_with_players(
+            board_size(size, compact),
+            ("Analysis", accent),
+            ("Analysis", accent),
+        );
+        let current_ply = self.analysis.game.moves().len();
+        let total_moves = self.analysis.full_game().moves().len();
         let tabs = row![
-            tab("Moves", PanelTab::Moves),
-            tab("Review", PanelTab::Actions),
-            tab("Position", PanelTab::Position)
+            self.panel_tab_button("Moves", PanelTab::Moves),
+            self.panel_tab_button("Review", PanelTab::Actions),
+            self.panel_tab_button("Position", PanelTab::Position),
         ]
         .spacing(5);
-        let status_card = container(
-            column![
-                text(status).size(11).color(accent()),
-                text(&w.ui.notice).size(13)
-            ]
-            .spacing(5),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .style(card_style);
-        let replace_prompt: Element<'_, Message> = if w.replace_pending() {
+        let replace_prompt: Element<'_, Message> = if self.replace_pending() {
             container(
                 column![
-                    text("Replace the Analysis board with the incoming game?").size(13),
-                    text("The current Analysis line and game review will be discarded.")
-                        .size(11)
+                    text("Replace the Analysis board with the incoming game?").size(13.5),
+                    text("The current analysis line and game review will be discarded.")
+                        .size(11.5)
                         .color(muted()),
                     row![
-                        button("Replace").on_press(msg(WindowMessage::ConfirmResult)),
+                        self.accent_action("Replace", Message::ConfirmResult),
                         button("Cancel")
-                            .on_press(msg(WindowMessage::CancelResult))
-                            .style(button::secondary)
+                            .on_press(Message::CancelResult)
+                            .style(button::secondary),
                     ]
                     .spacing(6)
                 ]
@@ -1794,34 +2652,14 @@ impl App {
             )
             .padding(10)
             .width(Length::Fill)
-            .style(card_style)
+            .style(prompt_style(accent))
             .into()
         } else {
             iced::widget::space().height(0).into()
         };
-        let body: Element<'_, Message> = match w.ui.panel_tab {
+        let body: Element<'_, Message> = match self.ui.panel_tab {
             PanelTab::Moves => {
-                let move_list: Element<'_, Message> = if moves.is_empty() {
-                    text("Moves will appear here.")
-                        .size(13)
-                        .color(muted())
-                        .into()
-                } else {
-                    column(moves.into_iter().enumerate().map(|(i, label)| {
-                        button(text(label).size(14).width(Length::Fill))
-                            .style(if current_ply == i + 1 {
-                                button::secondary
-                            } else {
-                                button::text
-                            })
-                            .padding([4, 8])
-                            .width(Length::Fill)
-                            .on_press(msg(WindowMessage::Review(i + 1)))
-                            .into()
-                    }))
-                    .spacing(2)
-                    .into()
-                };
+                let list = self.move_list(current_ply);
                 let move_height = if compact {
                     Length::Fixed(150.0)
                 } else {
@@ -1829,29 +2667,27 @@ impl App {
                 };
                 column![
                     row![
-                        button("New").on_press(msg(WindowMessage::New)),
+                        self.accent_action("New", Message::New),
                         button("Undo")
-                            .on_press(msg(WindowMessage::Undo))
+                            .on_press(Message::Undo)
                             .style(button::secondary),
                         button("Flip")
-                            .on_press(msg(WindowMessage::Flip))
+                            .on_press(Message::Flip)
                             .style(button::secondary)
                     ]
                     .spacing(6),
                     row![
                         button("|<")
-                            .on_press(msg(WindowMessage::Review(0)))
+                            .on_press(Message::Review(0))
                             .style(button::secondary),
                         button("<")
-                            .on_press(msg(WindowMessage::Review(current_ply.saturating_sub(1))))
+                            .on_press(Message::Review(current_ply.saturating_sub(1)))
                             .style(button::secondary),
                         button(">")
-                            .on_press(msg(WindowMessage::Review(
-                                (current_ply + 1).min(total_moves)
-                            )))
+                            .on_press(Message::Review((current_ply + 1).min(total_moves)))
                             .style(button::secondary),
                         button(">|")
-                            .on_press(msg(WindowMessage::Review(total_moves)))
+                            .on_press(Message::Review(total_moves))
                             .style(button::secondary),
                         text(format!("{current_ply} / {total_moves}"))
                             .size(12)
@@ -1859,13 +2695,13 @@ impl App {
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
-                    container(scrollable(move_list).height(move_height))
+                    container(scrollable(list).height(move_height))
                         .padding(8)
                         .width(Length::Fill)
                         .height(move_height)
                         .style(card_style),
                     button("Analyze position")
-                        .on_press(msg(WindowMessage::Analyze))
+                        .on_press(Message::Analyze)
                         .style(button::secondary),
                 ]
                 .spacing(10)
@@ -1878,7 +2714,7 @@ impl App {
             }
             PanelTab::Actions => {
                 let review_control: Element<'_, Message> =
-                    if let Some(progress) = &w.ui.report_progress {
+                    if let Some(progress) = &self.ui.report_progress {
                         column![
                             text(format!(
                                 "Reviewing positions: {} / {}",
@@ -1887,18 +2723,18 @@ impl App {
                             ))
                             .size(12),
                             button("Cancel game review")
-                                .on_press(msg(WindowMessage::CancelAnalysis))
+                                .on_press(Message::CancelAnalysis)
                                 .style(button::secondary)
                         ]
                         .spacing(6)
                         .into()
                     } else {
                         button("Analyze entire game")
-                            .on_press(msg(WindowMessage::AnalyzeGame))
+                            .on_press(Message::AnalyzeGame)
                             .style(button::secondary)
                             .into()
                     };
-                let details: Element<'_, Message> = if let Some(report) = &w.report {
+                let details: Element<'_, Message> = if let Some(report) = &self.analysis.report {
                     let entries = report.moves.iter().enumerate().map(|(index, review)| {
                         let loss = review
                             .centipawn_loss
@@ -1912,7 +2748,7 @@ impl App {
                             .size(13)
                             .width(Length::Fill),
                         )
-                        .on_press(msg(WindowMessage::ReportMove(index)))
+                        .on_press(Message::ReportMove(index))
                         .style(button::text)
                         .width(Length::Fill)
                         .into()
@@ -1932,10 +2768,8 @@ impl App {
                 };
                 column![
                     text("ENGINE DEPTH").size(11).color(muted()),
-                    pick_list(DEPTH_OPTIONS, Some(w.depth), move |depth| {
-                        msg(WindowMessage::Depth(depth))
-                    })
-                    .width(Length::Fill),
+                    pick_list(DEPTH_OPTIONS, Some(self.analysis.depth), Message::Depth)
+                        .width(Length::Fill),
                     review_control,
                     text("Approximate evaluation; select a move to inspect.")
                         .size(12)
@@ -1950,135 +2784,52 @@ impl App {
                 })
                 .into()
             }
-            PanelTab::Position => column![
-                text("ENTER A MOVE").size(11).color(muted()),
-                row![
-                    text_input("e2e4", &w.ui.move_input)
-                        .on_input(move |value| msg(WindowMessage::MoveTextChanged(value)))
-                        .on_submit(msg(WindowMessage::SubmitMove))
-                        .width(Length::Fill),
-                    button("Move")
-                        .on_press(msg(WindowMessage::SubmitMove))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                text("POSITION FEN").size(11).color(muted()),
-                text_input("Paste FEN", &w.ui.fen_input)
-                    .on_input(move |value| msg(WindowMessage::FenChanged(value)))
-                    .on_submit(msg(WindowMessage::LoadFen)),
-                row![
-                    button("Load FEN")
-                        .on_press(msg(WindowMessage::LoadFen))
-                        .style(button::secondary),
-                    button("Copy FEN")
-                        .on_press(msg(WindowMessage::CopyFen))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                row![
-                    button("Open PGN")
-                        .on_press(msg(WindowMessage::Open))
-                        .style(button::secondary),
-                    button("Save PGN")
-                        .on_press(msg(WindowMessage::Save))
-                        .style(button::secondary)
-                ]
-                .spacing(6),
-                button("Restart position")
-                    .on_press(msg(WindowMessage::Reset))
-                    .style(button::text),
-            ]
-            .spacing(10)
-            .into(),
+            PanelTab::Position => self.position_tab(),
         };
-        let panel = column![
-            text("Analysis board").size(23),
-            status_card,
-            replace_prompt,
-            tabs,
-            body
-        ]
-        .spacing(10)
-        .width(Length::Fill)
-        .height(if compact {
-            Length::Shrink
-        } else {
-            Length::Fill
-        });
-        let content: Element<'_, Message> = if compact {
-            scrollable(column![container(board_area).center_x(Length::Fill), panel].spacing(18))
-                .height(Length::Fill)
-                .into()
-        } else {
-            row![
-                container(board_area)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                container(panel).width(340).height(Length::Fill)
-            ]
-            .spacing(20)
-            .height(Length::Fill)
-            .into()
-        };
-        container(column![header, content].spacing(16).padding(20))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let panel = self.board_panel(accent, tabs.into(), Some(replace_prompt), body, compact);
+        self.frame(board_area, panel, compact)
     }
 
-    fn library_layout<'a>(
-        &'a self,
-        id: window::Id,
-        w: &'a LibraryWindow,
-        size: Size,
-    ) -> Element<'a, Message> {
-        let msg = move |m: WindowMessage| Message::Window(id, m);
-        let compact = size.width < 900.0 || size.height < 700.0;
-        let header = nav_bar(WindowKind::Library, compact);
-        let tab = move |label: &'static str, value: LibraryTab| {
-            button(text(label).size(14))
-                .on_press(msg(WindowMessage::LibraryTab(value)))
-                .style(if w.tab == value {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .padding([7, 11])
+    // ----- Library screen (History + Settings, no board) -----
+
+    fn library_body(&self, size: Size, compact: bool) -> Element<'_, Message> {
+        let accent = Screen::Library.accent();
+        let tab = |label: &'static str, value: LibraryTab| {
+            let active = self.library_tab == value;
+            button(
+                text(label)
+                    .size(14)
+                    .color(if active { on_accent() } else { soft_text() }),
+            )
+            .on_press(Message::LibraryTab(value))
+            .style(move |theme, status| screen_button_style(theme, status, accent, active))
+            .padding([7, 14])
         };
         let tabs = row![
             tab("History", LibraryTab::History),
             tab("Settings", LibraryTab::Settings)
         ]
         .spacing(6);
-        let body: Element<'_, Message> = match w.tab {
-            LibraryTab::History => self.library_history(id, w),
+        let body: Element<'_, Message> = match self.library_tab {
+            LibraryTab::History => self.library_history(),
             LibraryTab::Settings => self.library_settings(size, compact),
         };
-        container(
-            column![
-                header,
-                text("Library").size(28),
-                tabs,
-                container(body).width(Length::Fill).height(Length::Fill)
-            ]
-            .spacing(14)
-            .padding(20),
-        )
-        .width(Length::Fill)
+        column![
+            tabs,
+            container(body).width(Length::Fill).height(Length::Fill)
+        ]
+        .spacing(12)
         .height(Length::Fill)
         .into()
     }
 
-    fn library_history<'a>(&'a self, id: window::Id, w: &'a LibraryWindow) -> Element<'a, Message> {
-        let msg = move |m: WindowMessage| Message::Window(id, m);
+    fn library_history(&self) -> Element<'_, Message> {
         let mut entries = iced::widget::Column::new()
             .spacing(8)
-            .push(text("Saved sessions").size(19));
+            .push(text("Saved sessions").size(18));
         if self.session_entries.is_empty() {
             entries = entries.push(
-                text("No saved unfinished games. Use Save progress in a Play window.")
+                text("No saved unfinished games. Use Save progress in a Play screen.")
                     .size(13)
                     .color(muted()),
             );
@@ -2106,18 +2857,18 @@ impl App {
                             ]
                             .spacing(5)
                             .width(Length::Fill),
-                            text("Resume  →").size(13).color(accent())
+                            text("Resume  →").size(13).color(accent()),
                         ]
                         .align_y(iced::Alignment::Center),
                     )
-                    .on_press(msg(WindowMessage::RequestResume(index)))
+                    .on_press(Message::RequestResume(index))
                     .style(list_row_style)
                     .padding([12, 16])
                     .width(Length::Fill),
                 );
             }
         }
-        entries = entries.push(text("Completed games").size(19));
+        entries = entries.push(text("Completed games").size(18));
         if self.archive_entries.is_empty() {
             entries = entries.push(
                 text("No completed games saved yet.")
@@ -2142,18 +2893,18 @@ impl App {
                             ]
                             .spacing(5)
                             .width(Length::Fill),
-                            text("Open in analysis  →").size(13).color(accent())
+                            text("Open in analysis  →").size(13).color(accent()),
                         ]
                         .align_y(iced::Alignment::Center),
                     )
-                    .on_press(msg(WindowMessage::OpenArchived(i)))
+                    .on_press(Message::OpenArchived(i))
                     .style(list_row_style)
                     .padding([12, 16])
                     .width(Length::Fill),
                 );
             }
         }
-        let confirm: Element<'_, Message> = if let Some(index) = w.pending_resume {
+        let confirm: Element<'_, Message> = if let Some(index) = self.pending_resume {
             let target = self
                 .session_entries
                 .get(index)
@@ -2168,14 +2919,16 @@ impl App {
                         "Replace the current {target} game with this saved session?"
                     ))
                     .size(15),
-                    text("Only the {target} window is changed. Clock times are not restored.")
-                        .size(12)
-                        .color(muted()),
+                    text(format!(
+                        "Only the {target} screen is changed; the clock is off after resuming."
+                    ))
+                    .size(12)
+                    .color(muted()),
                     row![
-                        button("Resume game").on_press(msg(WindowMessage::ConfirmResume)),
+                        self.accent_action("Resume game", Message::ConfirmResume),
                         button("Cancel")
-                            .on_press(msg(WindowMessage::CancelResume))
-                            .style(button::secondary)
+                            .on_press(Message::CancelResume)
+                            .style(button::secondary),
                     ]
                     .spacing(6)
                 ]
@@ -2190,7 +2943,7 @@ impl App {
         };
         column![
             text("Saved sessions and completed games are stored on this device.")
-                .size(14)
+                .size(13.5)
                 .color(muted()),
             confirm,
             text(
@@ -2223,7 +2976,7 @@ impl App {
         };
         let mut updates = iced::widget::Column::new()
             .spacing(10)
-            .push(text("Updates").size(20))
+            .push(text("Updates").size(19))
             .push(
                 text("A request to GitHub is made only when you press the button.")
                     .size(13)
@@ -2246,15 +2999,15 @@ impl App {
             Some(Err(error)) => updates = updates.push(text(error).size(13)),
             None => {}
         }
-        let preview_size = (size.width - 120.0).clamp(160.0, 224.0);
+        let preview_size = (size.width - 140.0).clamp(160.0, 208.0);
         let preview = Canvas::new(AppearancePreview {
             preferences: &self.preferences,
         })
         .width(preview_size)
         .height(preview_size);
         let appearance = column![
-            text("Appearance").size(20),
-            text("Preview · starting position · applies to every window")
+            text("Appearance").size(19),
+            text("Preview · starting position · applies to every screen")
                 .size(12)
                 .color(muted()),
             preview,
@@ -2278,816 +3031,28 @@ impl App {
             text(
                 self.settings_error
                     .as_deref()
-                    .unwrap_or("Settings are stored on this device and shared by all windows.")
+                    .unwrap_or("Settings are stored on this device and shared by all screens.")
             )
             .size(12)
             .color(muted()),
         ]
-        .spacing(12);
+        .spacing(11);
         let appearance = container(appearance)
-            .padding(20)
+            .padding(18)
             .width(Length::Fill)
             .style(card_style);
         let updates = container(updates)
-            .padding(20)
+            .padding(18)
             .width(Length::Fill)
             .style(card_style);
         let cards: Element<'_, Message> = if compact {
-            column![appearance, updates].spacing(16).into()
+            column![appearance, updates].spacing(14).into()
         } else {
-            row![appearance, updates].spacing(16).into()
+            row![appearance, updates].spacing(14).into()
         };
-        scrollable(column![cards, text("").size(1)].spacing(0))
+        scrollable(column![cards].spacing(0))
             .height(Length::Fill)
             .into()
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        for state in self.windows.values_mut() {
-            state.cancel_tasks();
-        }
-    }
-}
-impl PlayWindow {
-    fn update(&mut self, app: &mut App, id: window::Id, message: WindowMessage) -> Task<Message> {
-        match message {
-            WindowMessage::Click(square) => {
-                if self.ui.busy
-                    || !self.clock_allows_move()
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.game.is_game_over()
-                    || self.review.is_some()
-                    || (self.is_stockfish()
-                        && self.game.position.side_to_move() != self.player.side())
-                {
-                    return Task::none();
-                }
-                if let Some(from) = self.ui.selected.filter(|from| *from != square) {
-                    return self.move_piece(id, from, square);
-                }
-                self.ui.selected = (self.game.position.color_on(square)
-                    == Some(self.game.position.side_to_move()))
-                .then_some(square);
-            }
-            WindowMessage::Drag(from, to) => return self.move_piece(id, from, to),
-            WindowMessage::Promote(promotion) => {
-                if let Some((from, to)) = self.ui.pending_promotion.take() {
-                    return self.finish_move(id, from, to, promotion.role());
-                }
-            }
-            WindowMessage::CancelPromotion => {
-                self.ui.pending_promotion = None;
-                self.ui.selected = None;
-                self.ui.notice = "Promotion cancelled".into();
-            }
-            WindowMessage::Panel(tab) => self.ui.panel_tab = tab,
-            WindowMessage::Player(player) => {
-                if !self.is_stockfish() || self.player == player {
-                    // Re-selecting the current side is not a request to reset the game.
-                    return Task::none();
-                }
-                if !self.is_unstarted() {
-                    self.ui.notice = "Start a new game before changing sides".into();
-                    return Task::none();
-                }
-                self.ui.invalidate();
-                self.player = player;
-                self.flipped = player == Player::Black;
-                self.game = Game::default();
-                self.review = None;
-                self.clock.reset();
-                self.last_archived_pgn = None;
-                self.ui.notice = format!("New game — you play {player}");
-                return self.maybe_search(id);
-            }
-            WindowMessage::Depth(depth) => {
-                if !(1..=32).contains(&depth) || self.depth == depth {
-                    return Task::none();
-                }
-                self.depth = depth;
-                // Restart a running search at the new depth; keep interaction state.
-                self.ui.cancel_tasks();
-                return self.maybe_search(id);
-            }
-            WindowMessage::CopyToAnalysis => {
-                if self.ui.pending_promotion.is_some() || self.ui.confirmation.is_some() {
-                    self.ui.notice = "Finish the current prompt before copying to Analysis".into();
-                    return Task::none();
-                }
-                let game = self.full_game().clone();
-                let flipped = self.flipped;
-                self.ui.notice = "Game sent to the Analysis window".into();
-                return app.deliver_copy_to_analysis(game, flipped);
-            }
-            WindowMessage::SaveSession => {
-                let session = Session {
-                    game: self.full_game().clone(),
-                    mode: if self.is_local() {
-                        SessionMode::Local
-                    } else {
-                        SessionMode::Stockfish
-                    },
-                    player: if self.is_local() {
-                        Side::White
-                    } else {
-                        self.player.side()
-                    },
-                    flipped: self.flipped,
-                    depth: self.depth,
-                };
-                let result = app
-                    .session_dir
-                    .as_ref()
-                    .ok_or_else(|| "Session directory is unavailable".to_owned())
-                    .and_then(|dir| session::save(dir, &session));
-                match result {
-                    Ok(()) => {
-                        app.session_warning = None;
-                        self.ui.notice =
-                            "Progress saved locally. Clock times are not saved.".into();
-                    }
-                    Err(error) => {
-                        app.session_warning = Some(error.clone());
-                        self.ui.notice = error;
-                    }
-                }
-            }
-            WindowMessage::MoveTextChanged(value) => self.ui.move_input = value,
-            WindowMessage::SubmitMove => {
-                if self.ui.busy
-                    || !self.clock_allows_move()
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.review.is_some()
-                    || self.game.is_game_over()
-                    || (self.is_stockfish()
-                        && self.game.position.side_to_move() != self.player.side())
-                {
-                    self.ui.notice = "Cannot move right now".into();
-                    return Task::none();
-                }
-                let input = self.ui.move_input.trim().to_ascii_lowercase();
-                if !input.is_ascii() || !(input.len() == 4 || input.len() == 5) {
-                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
-                    return Task::none();
-                }
-                let from = input.get(..2).and_then(|v| v.parse::<Square>().ok());
-                let to = input.get(2..4).and_then(|v| v.parse::<Square>().ok());
-                if let (Some(from), Some(to)) = (from, to) {
-                    if input.len() == 4 && self.game.legal_targets(from).contains(&to) {
-                        self.ui.move_input.clear();
-                        return self.move_piece(id, from, to);
-                    }
-                    if input.len() == 5 {
-                        let was_over = self.game.is_game_over();
-                        self.sync_clock();
-                        if !was_over && self.game.is_game_over() {
-                            return Task::none();
-                        }
-                        if self.game.is_game_over() || !self.clock_allows_move() {
-                            self.ui.notice = "Start the clock before moving".into();
-                            return Task::none();
-                        }
-                        let moved = self.game.position.side_to_move();
-                        match self.game.play_uci(&input) {
-                            Ok(()) => {
-                                self.clock_after_move(moved);
-                                self.ui.move_input.clear();
-                                self.review = None;
-                                self.ui.invalidate();
-                                self.ui.notice =
-                                    format!("{:?} to move", self.game.position.side_to_move());
-                                return self.maybe_search(id);
-                            }
-                            Err(error) => self.ui.notice = error,
-                        }
-                    } else {
-                        self.ui.notice = "Illegal move".into();
-                    }
-                } else {
-                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
-                }
-            }
-            WindowMessage::FenChanged(value) => self.ui.fen_input = value,
-            WindowMessage::LoadFen => match Game::from_fen(&self.ui.fen_input) {
-                Ok(game) => {
-                    self.ui.invalidate();
-                    self.clock.reset();
-                    self.game = game;
-                    self.review = None;
-                    self.last_archived_pgn = None;
-                    self.ui.notice = "FEN loaded as a new game".into();
-                    return self.maybe_search(id);
-                }
-                Err(error) => self.ui.notice = error,
-            },
-            WindowMessage::CopyFen => {
-                self.ui.notice = "Position FEN copied".into();
-                return iced::clipboard::write(self.game.fen());
-            }
-            WindowMessage::RequestResign | WindowMessage::RequestDraw => {
-                if self.ui.busy
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.review.is_some()
-                    || self.game.is_game_over()
-                {
-                    self.ui.notice = "Cannot end the game right now".into();
-                } else if matches!(message, WindowMessage::RequestDraw) {
-                    if self.is_local() {
-                        self.ui.confirmation = Some(Confirmation::AgreeDraw);
-                    }
-                } else {
-                    let side = if self.is_stockfish() {
-                        self.player.side()
-                    } else {
-                        self.game.position.side_to_move()
-                    };
-                    self.ui.confirmation = Some(Confirmation::Resign(side));
-                }
-            }
-            WindowMessage::CancelResult => self.ui.confirmation = None,
-            WindowMessage::ConfirmResult => {
-                let Some(action) = self.ui.confirmation.take() else {
-                    return Task::none();
-                };
-                let result = match action {
-                    Confirmation::Resign(side) => self.game.resign(side),
-                    Confirmation::AgreeDraw => self.game.agree_draw(),
-                    Confirmation::ReplaceAnalysis => return Task::none(),
-                };
-                match result {
-                    Ok(()) => {
-                        self.clock.pause();
-                        self.ui.invalidate();
-                        self.ui.notice = format!("Game over: {}", self.game.result());
-                    }
-                    Err(error) => self.ui.notice = error,
-                }
-            }
-            WindowMessage::ClaimRepetition => {
-                if self.ui.busy
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.review.is_some()
-                {
-                    self.ui.notice = "Cannot claim a draw right now".into();
-                } else {
-                    match self.game.claim_repetition() {
-                        Ok(()) => {
-                            self.clock.pause();
-                            self.ui.invalidate();
-                            self.ui.notice = "Draw claimed by threefold repetition".into();
-                        }
-                        Err(error) => self.ui.notice = error,
-                    }
-                }
-            }
-            WindowMessage::ClockPreset(preset) => {
-                if self.is_local() {
-                    self.clock = Clock::new(preset);
-                    self.ui.notice = "Clock reset; press Start clock to play".into();
-                }
-            }
-            WindowMessage::ClockToggle => {
-                if self.is_local() {
-                    if self.clock.running_side().is_some() {
-                        self.clock.pause();
-                        self.ui.notice = "Clock paused".into();
-                    } else if self.review.is_none()
-                        && !self.game.is_game_over()
-                        && !self.ui.busy
-                        && self
-                            .clock
-                            .start(self.game.position.side_to_move(), Instant::now())
-                    {
-                        self.ui.notice = "Clock running".into();
-                    }
-                }
-            }
-            WindowMessage::Review(ply) => {
-                if self.review_ply(ply) && self.review.is_none() {
-                    return self.maybe_search(id);
-                }
-            }
-            WindowMessage::Flip => self.flipped = !self.flipped,
-            WindowMessage::New => {
-                self.ui.invalidate();
-                self.game = Game::default();
-                self.review = None;
-                self.clock.reset();
-                self.last_archived_pgn = None;
-                self.ui.notice = "New game".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Reset => {
-                self.ui.invalidate();
-                self.game.reset();
-                self.review = None;
-                self.clock.reset();
-                self.last_archived_pgn = None;
-                self.ui.notice = "Position restarted".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Undo => {
-                if self.review.is_some() {
-                    let target = self.game.moves().len().saturating_sub(1);
-                    if self.review_ply(target) && self.review.is_none() {
-                        return self.maybe_search(id);
-                    }
-                    return Task::none();
-                }
-                self.ui.invalidate();
-                let had_adjudication = self.game.has_adjudication();
-                self.clock.reset();
-                self.last_archived_pgn = None;
-                if self.game.undo()
-                    && !had_adjudication
-                    && self.is_stockfish()
-                    && self.game.position.side_to_move() != self.player.side()
-                {
-                    self.game.undo();
-                }
-                self.ui.notice = "Move undone".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Engine(generation, result) => {
-                if generation != self.ui.generation {
-                    return Task::none();
-                }
-                self.ui.busy = false;
-                self.ui.search_cancel = None;
-                match result {
-                    Ok(analysis) => {
-                        self.ui.notice = format!(
-                            "Evaluation (White): {} · depth {} · best {}",
-                            analysis.score, analysis.depth, analysis.best_move
-                        );
-                        if self.is_stockfish()
-                            && self.review.is_none()
-                            && self.game.position.side_to_move() != self.player.side()
-                        {
-                            self.ui.hint = None;
-                            if let Err(error) = self.game.play_uci(&analysis.best_move) {
-                                self.ui.notice = error;
-                            } else if self.game.is_game_over() {
-                                self.ui.notice = format!("Game over: {}", self.game.result());
-                            }
-                        } else {
-                            self.ui.hint = Some(analysis);
-                        }
-                    }
-                    Err(error) => self.ui.notice = error,
-                }
-            }
-            WindowMessage::Open => {
-                let generation = self.ui.generation;
-                return Task::perform(
-                    worker(|| {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PGN", &["pgn"])
-                            .pick_file()
-                        else {
-                            return Ok(None);
-                        };
-                        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-                        Game::from_pgn(&data).map(Box::new).map(Some)
-                    }),
-                    move |result| {
-                        Message::Window(
-                            id,
-                            WindowMessage::Opened(
-                                generation,
-                                result.and_then(std::convert::identity),
-                            ),
-                        )
-                    },
-                );
-            }
-            WindowMessage::Opened(generation, result) => {
-                if generation != self.ui.generation {
-                    if matches!(result, Ok(Some(_))) {
-                        self.ui.notice =
-                            "Position changed while the dialog was open; PGN not loaded".into();
-                    }
-                    return Task::none();
-                }
-                match result {
-                    Ok(Some(game)) => {
-                        self.ui.invalidate();
-                        self.clock.reset();
-                        self.game = *game;
-                        self.review = None;
-                        self.last_archived_pgn = None;
-                        self.ui.notice = "PGN loaded".into();
-                        return self.maybe_search(id);
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.ui.notice = format!("Cannot open PGN: {error}"),
-                }
-            }
-            WindowMessage::Save => {
-                let pgn = self.full_game().to_pgn();
-                let generation = self.ui.generation;
-                return Task::perform(
-                    worker(move || {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PGN", &["pgn"])
-                            .set_file_name("game.pgn")
-                            .save_file()
-                        else {
-                            return Ok(false);
-                        };
-                        std::fs::write(path, pgn).map_err(|e| e.to_string())?;
-                        Ok(true)
-                    }),
-                    move |result| {
-                        Message::Window(
-                            id,
-                            WindowMessage::Saved(
-                                generation,
-                                result.and_then(std::convert::identity),
-                            ),
-                        )
-                    },
-                );
-            }
-            WindowMessage::Saved(generation, result) => {
-                if generation != self.ui.generation {
-                    return Task::none();
-                }
-                match result {
-                    Ok(true) => self.ui.notice = "PGN saved".into(),
-                    Ok(false) => {}
-                    Err(error) => self.ui.notice = format!("Cannot save PGN: {error}"),
-                }
-            }
-            _ => {}
-        }
-        Task::none()
-    }
-}
-
-impl AnalysisWindow {
-    fn update(&mut self, _app: &mut App, id: window::Id, message: WindowMessage) -> Task<Message> {
-        // A pending incoming game is a prompt like any other: the board waits
-        // for Replace or Cancel before anything can change the line.
-        if self.replace_pending()
-            && !matches!(
-                message,
-                WindowMessage::ConfirmResult
-                    | WindowMessage::CancelResult
-                    | WindowMessage::Panel(_)
-                    | WindowMessage::Flip
-                    | WindowMessage::MoveTextChanged(_)
-                    | WindowMessage::FenChanged(_)
-                    | WindowMessage::CopyFen
-            )
-        {
-            self.ui.notice = "Confirm or cancel the incoming game first".into();
-            return Task::none();
-        }
-        match message {
-            WindowMessage::Click(square) => {
-                if self.ui.busy
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.game.is_game_over()
-                    || self.review.is_some()
-                {
-                    return Task::none();
-                }
-                if let Some(from) = self.ui.selected.filter(|from| *from != square) {
-                    return self.move_piece(id, from, square);
-                }
-                self.ui.selected = (self.game.position.color_on(square)
-                    == Some(self.game.position.side_to_move()))
-                .then_some(square);
-            }
-            WindowMessage::Drag(from, to) => return self.move_piece(id, from, to),
-            WindowMessage::Promote(promotion) => {
-                if let Some((from, to)) = self.ui.pending_promotion.take() {
-                    return self.finish_move(id, from, to, promotion.role());
-                }
-            }
-            WindowMessage::CancelPromotion => {
-                self.ui.pending_promotion = None;
-                self.ui.selected = None;
-                self.ui.notice = "Promotion cancelled".into();
-            }
-            WindowMessage::Panel(tab) => self.ui.panel_tab = tab,
-            WindowMessage::Flip => self.flipped = !self.flipped,
-            WindowMessage::Depth(depth) => {
-                if !(1..=32).contains(&depth) || self.depth == depth {
-                    return Task::none();
-                }
-                self.depth = depth;
-                // A review computed at another depth no longer describes this window.
-                self.report = None;
-                self.ui.cancel_tasks();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Analyze => {
-                self.ui.invalidate();
-                return self.search(id);
-            }
-            WindowMessage::AnalyzeGame => return self.analyze_game(id),
-            WindowMessage::CancelAnalysis => {
-                self.ui.invalidate();
-                self.ui.notice = "Analysis cancelled".into();
-            }
-            WindowMessage::ReportMove(index) => {
-                let Some(entry) = self
-                    .report
-                    .as_ref()
-                    .and_then(|report| report.moves.get(index))
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                if index > self.full_game().moves().len() {
-                    // Defensive: a review that does not fit the line on the board is stale.
-                    self.report = None;
-                    self.ui.notice =
-                        "Game review no longer matches the board; run Analyze entire game again"
-                            .into();
-                    return Task::none();
-                }
-                if !self.review_ply(index) {
-                    return Task::none();
-                }
-                self.ui.hint = Some(entry.before);
-                self.ui.notice = format!(
-                    "{}: {}. Best move shown on the board.",
-                    entry.label, entry.classification
-                );
-            }
-            WindowMessage::Review(ply) => {
-                if self.review_ply(ply) && self.review.is_none() {
-                    return self.maybe_search(id);
-                }
-            }
-            WindowMessage::New => {
-                self.invalidate();
-                self.game = Game::default();
-                self.review = None;
-                self.report = None;
-                self.ui.notice = "New game".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Reset => {
-                self.invalidate();
-                self.game.reset();
-                self.review = None;
-                self.report = None;
-                self.ui.notice = "Position restarted".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::Undo => {
-                if self.review.is_some() {
-                    let target = self.game.moves().len().saturating_sub(1);
-                    if self.review_ply(target) && self.review.is_none() {
-                        return self.maybe_search(id);
-                    }
-                    return Task::none();
-                }
-                self.ui.invalidate();
-                self.report = None;
-                self.game.undo();
-                self.ui.notice = "Move undone".into();
-                return self.maybe_search(id);
-            }
-            WindowMessage::MoveTextChanged(value) => self.ui.move_input = value,
-            WindowMessage::SubmitMove => {
-                if self.ui.busy
-                    || self.ui.pending_promotion.is_some()
-                    || self.ui.confirmation.is_some()
-                    || self.review.is_some()
-                    || self.game.is_game_over()
-                {
-                    self.ui.notice = "Cannot move right now".into();
-                    return Task::none();
-                }
-                let input = self.ui.move_input.trim().to_ascii_lowercase();
-                if !input.is_ascii() || !(input.len() == 4 || input.len() == 5) {
-                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
-                    return Task::none();
-                }
-                let from = input.get(..2).and_then(|v| v.parse::<Square>().ok());
-                let to = input.get(2..4).and_then(|v| v.parse::<Square>().ok());
-                if let (Some(from), Some(to)) = (from, to) {
-                    if input.len() == 4 && self.game.legal_targets(from).contains(&to) {
-                        self.ui.move_input.clear();
-                        return self.move_piece(id, from, to);
-                    }
-                    if input.len() == 5 {
-                        match self.game.play_uci(&input) {
-                            Ok(()) => {
-                                self.ui.move_input.clear();
-                                self.review = None;
-                                self.report = None;
-                                self.invalidate();
-                                self.ui.notice =
-                                    format!("{:?} to move", self.game.position.side_to_move());
-                                return self.maybe_search(id);
-                            }
-                            Err(error) => self.ui.notice = error,
-                        }
-                    } else {
-                        self.ui.notice = "Illegal move".into();
-                    }
-                } else {
-                    self.ui.notice = "Enter a move like e2e4 or e7e8q".into();
-                }
-            }
-            WindowMessage::FenChanged(value) => self.ui.fen_input = value,
-            WindowMessage::LoadFen => match Game::from_fen(&self.ui.fen_input) {
-                Ok(game) => {
-                    self.load_game(game, "FEN loaded as a new game");
-                    return self.maybe_search(id);
-                }
-                Err(error) => self.ui.notice = error,
-            },
-            WindowMessage::CopyFen => {
-                self.ui.notice = "Position FEN copied".into();
-                return iced::clipboard::write(self.game.fen());
-            }
-            WindowMessage::ConfirmResult => {
-                if let Some(Confirmation::ReplaceAnalysis) = self.ui.confirmation.take() {
-                    if let Some(pending) = self.pending_replace.take() {
-                        self.apply_copy(pending.game, pending.flipped);
-                    }
-                }
-            }
-            WindowMessage::CancelResult => {
-                self.ui.confirmation = None;
-                self.pending_replace = None;
-            }
-            WindowMessage::Report(generation, result) => {
-                if generation != self.ui.generation {
-                    return Task::none();
-                }
-                self.ui.busy = false;
-                self.ui.search_cancel = None;
-                self.ui.report_progress = None;
-                match result {
-                    Ok(report) => {
-                        self.ui.notice =
-                            format!("Game review complete: {} moves", report.moves.len());
-                        self.report = Some(report);
-                    }
-                    Err(error) => self.ui.notice = error,
-                }
-            }
-            WindowMessage::Engine(generation, result) => {
-                if generation != self.ui.generation {
-                    return Task::none();
-                }
-                self.ui.busy = false;
-                self.ui.search_cancel = None;
-                match result {
-                    Ok(analysis) => {
-                        self.ui.notice = format!(
-                            "Evaluation (White): {} · depth {} · best {}",
-                            analysis.score, analysis.depth, analysis.best_move
-                        );
-                        self.ui.hint = Some(analysis);
-                    }
-                    Err(error) => self.ui.notice = error,
-                }
-            }
-            WindowMessage::Open => {
-                let generation = self.ui.generation;
-                return Task::perform(
-                    worker(|| {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PGN", &["pgn"])
-                            .pick_file()
-                        else {
-                            return Ok(None);
-                        };
-                        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-                        Game::from_pgn(&data).map(Box::new).map(Some)
-                    }),
-                    move |result| {
-                        Message::Window(
-                            id,
-                            WindowMessage::Opened(
-                                generation,
-                                result.and_then(std::convert::identity),
-                            ),
-                        )
-                    },
-                );
-            }
-            WindowMessage::Opened(generation, result) => {
-                if generation != self.ui.generation {
-                    if matches!(result, Ok(Some(_))) {
-                        self.ui.notice =
-                            "Position changed while the dialog was open; PGN not loaded".into();
-                    }
-                    return Task::none();
-                }
-                match result {
-                    Ok(Some(game)) => {
-                        self.load_game(*game, "PGN loaded");
-                        return self.maybe_search(id);
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.ui.notice = format!("Cannot open PGN: {error}"),
-                }
-            }
-            WindowMessage::Save => {
-                let pgn = self.full_game().to_pgn();
-                let generation = self.ui.generation;
-                return Task::perform(
-                    worker(move || {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PGN", &["pgn"])
-                            .set_file_name("game.pgn")
-                            .save_file()
-                        else {
-                            return Ok(false);
-                        };
-                        std::fs::write(path, pgn).map_err(|e| e.to_string())?;
-                        Ok(true)
-                    }),
-                    move |result| {
-                        Message::Window(
-                            id,
-                            WindowMessage::Saved(
-                                generation,
-                                result.and_then(std::convert::identity),
-                            ),
-                        )
-                    },
-                );
-            }
-            WindowMessage::Saved(generation, result) => {
-                if generation != self.ui.generation {
-                    return Task::none();
-                }
-                match result {
-                    Ok(true) => self.ui.notice = "PGN saved".into(),
-                    Ok(false) => {}
-                    Err(error) => self.ui.notice = format!("Cannot save PGN: {error}"),
-                }
-            }
-            _ => {}
-        }
-        Task::none()
-    }
-}
-
-impl LibraryWindow {
-    fn update(&mut self, app: &mut App, _id: window::Id, message: WindowMessage) -> Task<Message> {
-        match message {
-            WindowMessage::LibraryTab(tab) => {
-                if self.tab != tab {
-                    self.tab = tab;
-                    self.pending_resume = None;
-                }
-                if tab == LibraryTab::History {
-                    app.reload_archive();
-                    app.reload_sessions();
-                }
-            }
-            WindowMessage::RequestResume(index) => {
-                if self.tab == LibraryTab::History && index < app.session_entries.len() {
-                    self.pending_resume = Some(index);
-                }
-            }
-            WindowMessage::CancelResume => self.pending_resume = None,
-            WindowMessage::ConfirmResume => {
-                let Some(entry) = self
-                    .pending_resume
-                    .take()
-                    .and_then(|index| app.session_entries.get(index).cloned())
-                else {
-                    return Task::none();
-                };
-                return app.deliver_resume(entry.session);
-            }
-            WindowMessage::OpenArchived(index) => {
-                let Some(entry) = app.archive_entries.get(index).cloned() else {
-                    return Task::none();
-                };
-                match Game::from_pgn(entry.pgn.as_bytes()) {
-                    Ok(game) => {
-                        self.pending_resume = None;
-                        return app.deliver_archived_game(game);
-                    }
-                    Err(error) => {
-                        app.history_warning = Some(format!("Cannot open saved game: {error}"));
-                    }
-                }
-            }
-            _ => {}
-        }
-        Task::none()
     }
 }
 fn muted() -> Color {
@@ -3294,10 +3259,9 @@ struct BoardState {
     dragging: bool,
 }
 
-/// Read-only view of one board window used by the canvas program. The board
-/// draws from the same per-window state the side panel renders from.
+/// Read-only view of the board of the active screen, used by the canvas
+/// program. The board draws from the same state the hero strip and panel show.
 struct Board<'a> {
-    id: window::Id,
     game: &'a Game,
     selected: Option<Square>,
     pending_promotion: bool,
@@ -3309,15 +3273,8 @@ struct Board<'a> {
     coordinates: bool,
 }
 impl<'a> Board<'a> {
-    fn new(
-        id: window::Id,
-        game: &'a Game,
-        ui: &'a BoardUi,
-        flipped: bool,
-        preferences: &'a Preferences,
-    ) -> Self {
+    fn new(game: &'a Game, ui: &'a BoardUi, flipped: bool, preferences: &'a Preferences) -> Self {
         Self {
-            id,
             game,
             selected: ui.selected,
             pending_promotion: ui.pending_promotion.is_some(),
@@ -3358,14 +3315,13 @@ impl canvas::Program<Message> for Board<'_> {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         let size = bounds.width.min(bounds.height);
-        let target = |message: WindowMessage| Message::Window(self.id, message);
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let position = cursor.position_in(bounds)?;
                 let sq = self.square(position, size)?;
                 state.pressed = Some((sq, position));
                 state.dragging = false;
-                Some(canvas::Action::publish(target(WindowMessage::Click(sq))).and_capture())
+                Some(canvas::Action::publish(Message::Click(sq)).and_capture())
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let (Some((_, origin)), Some(position)) =
@@ -3389,8 +3345,7 @@ impl canvas::Program<Message> for Board<'_> {
                 {
                     if from != to {
                         return Some(
-                            canvas::Action::publish(target(WindowMessage::Drag(from, to)))
-                                .and_capture(),
+                            canvas::Action::publish(Message::Drag(from, to)).and_capture(),
                         );
                     }
                 }
@@ -3565,66 +3520,15 @@ impl canvas::Program<Message> for Board<'_> {
 mod tests {
     use super::*;
 
-    fn open(app: &mut App, kind: WindowKind) -> window::Id {
-        let _ = app.update(Message::OpenWindow(kind));
-        app.window_id(kind).expect("window state must exist")
+    fn show(app: &mut App, screen: Screen) {
+        let _ = app.update(Message::Navigate(screen));
+        assert_eq!(app.screen, screen);
     }
-
-    fn send(app: &mut App, id: window::Id, message: WindowMessage) {
-        let _ = app.update(Message::Window(id, message));
+    fn send(app: &mut App, message: Message) {
+        let _ = app.update(message);
     }
-
-    fn stockfish_app() -> (App, window::Id) {
-        let mut app = App::default();
-        let id = open(&mut app, WindowKind::Stockfish);
-        (app, id)
-    }
-
-    fn play(app: &App, id: window::Id) -> &PlayWindow {
-        match &app.windows[&id] {
-            WindowState::Stockfish(w) | WindowState::Local(w) => w,
-            _ => panic!("not a play window"),
-        }
-    }
-    fn play_mut(app: &mut App, id: window::Id) -> &mut PlayWindow {
-        match app.windows.get_mut(&id) {
-            Some(WindowState::Stockfish(w) | WindowState::Local(w)) => w,
-            _ => panic!("not a play window"),
-        }
-    }
-    fn analysis(app: &App, id: window::Id) -> &AnalysisWindow {
-        match &app.windows[&id] {
-            WindowState::Analysis(w) => w,
-            _ => panic!("not an analysis window"),
-        }
-    }
-    fn analysis_mut(app: &mut App, id: window::Id) -> &mut AnalysisWindow {
-        match app.windows.get_mut(&id) {
-            Some(WindowState::Analysis(w)) => w,
-            _ => panic!("not an analysis window"),
-        }
-    }
-    fn library_mut(app: &mut App, id: window::Id) -> &mut LibraryWindow {
-        match app.windows.get_mut(&id) {
-            Some(WindowState::Library(w)) => w,
-            _ => panic!("not a library window"),
-        }
-    }
-    fn board<'a>(app: &'a App, id: window::Id) -> Board<'a> {
-        match &app.windows[&id] {
-            WindowState::Stockfish(w) | WindowState::Local(w) => {
-                Board::new(id, &w.game, &w.ui, w.flipped, &app.preferences)
-            }
-            WindowState::Analysis(w) => Board::new(id, &w.game, &w.ui, w.flipped, &app.preferences),
-            WindowState::Library(_) => panic!("the Library window has no board"),
-        }
-    }
-    fn set_panel_tab(app: &mut App, id: window::Id, tab: PanelTab) {
-        match app.windows.get_mut(&id) {
-            Some(WindowState::Stockfish(w) | WindowState::Local(w)) => w.ui.panel_tab = tab,
-            Some(WindowState::Analysis(w)) => w.ui.panel_tab = tab,
-            _ => panic!("not a board window"),
-        }
+    fn board(app: &App) -> Board<'_> {
+        Board::new(app.game(), &app.ui, app.flipped(), &app.preferences)
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -3657,12 +3561,20 @@ mod tests {
         }
     }
 
-    // ----- F1 assertions, now addressed to individual native windows -----
+    fn hint(best_move: &str) -> Analysis {
+        Analysis {
+            best_move: best_move.into(),
+            score: "0.25".into(),
+            depth: 8,
+        }
+    }
+
+    // ----- F1/F2 invariants, now on in-app screens of one window -----
 
     #[test]
     fn board_coordinates_follow_player_orientation() {
-        let (mut app, sf) = stockfish_app();
-        let b = board(&app, sf);
+        let mut app = App::default();
+        let b = board(&app);
         assert_eq!(b.square(Point::new(0.0, 0.0), 512.0), Some(Square::A8));
         assert_eq!(b.square(Point::new(511.0, 511.0), 512.0), Some(Square::H1));
         assert_eq!(b.square(Point::new(512.0, 0.0), 512.0), None);
@@ -3672,8 +3584,8 @@ mod tests {
                 assert_eq!(b.square(b.center(square, size), size), Some(square));
             }
         }
-        play_mut(&mut app, sf).flipped = true;
-        let b = board(&app, sf);
+        app.stockfish.flipped = true;
+        let b = board(&app);
         assert_eq!(b.square(Point::new(0.0, 0.0), 512.0), Some(Square::H1));
         assert_eq!(b.square(Point::new(511.0, 511.0), 512.0), Some(Square::A8));
         for size in [80.0, 300.0, 512.0, 900.0] {
@@ -3696,27 +3608,29 @@ mod tests {
     #[test]
     fn flipping_preserves_game_and_player() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        let fen = play(&app, sf).game.fen();
-        send(&mut app, sf, WindowMessage::Flip);
-        assert!(play(&app, sf).flipped);
-        assert_eq!(play(&app, sf).player, Player::White);
-        assert_eq!(play(&app, sf).game.fen(), fen);
-        // Flipping the Stockfish window does not touch the other windows.
-        assert!(!play(&app, local).flipped);
-        assert!(!analysis(&app, an).flipped);
-        send(&mut app, sf, WindowMessage::Flip);
-        assert!(!play(&app, sf).flipped);
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        let fen = app.stockfish.game.fen();
+        send(&mut app, Message::Flip);
+        assert!(app.stockfish.flipped);
+        assert_eq!(app.stockfish.player, Player::White);
+        assert_eq!(app.stockfish.game.fen(), fen);
+        // Flipping one screen does not touch the other sessions.
+        assert!(!app.local.flipped);
+        assert!(!app.analysis.flipped);
+        send(&mut app, Message::Flip);
+        assert!(!app.stockfish.flipped);
+        show(&mut app, Screen::Analysis);
+        send(&mut app, Message::Flip);
+        assert!(app.analysis.flipped);
+        assert!(!app.stockfish.flipped);
+        assert!(!app.local.flipped);
     }
 
     #[test]
     fn appearance_preview_uses_initial_position_and_current_preferences() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        let before = play(&app, local).game.fen();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        let before = app.stockfish.game.fen();
         app.preferences.board = BoardTheme::Walnut;
         app.preferences.pieces = PieceSet::Meridian;
         app.preferences.coordinates = false;
@@ -3733,9 +3647,9 @@ mod tests {
             cozy_chess::Board::default().piece_on(Square::E2),
             Some(Role::Pawn)
         );
-        assert_eq!(play(&app, local).game.fen(), before);
-        // The board drawn in a window uses the same shared preferences.
-        let b = board(&app, local);
+        assert_eq!(app.stockfish.game.fen(), before);
+        // The board drawn in the window uses the same shared preferences.
+        let b = board(&app);
         assert_eq!(b.board_theme, BoardTheme::Walnut);
         assert_eq!(b.pieces, PieceSet::Meridian);
         assert!(!b.coordinates);
@@ -3746,29 +3660,31 @@ mod tests {
         let mut app = App::default();
         let dir = temp_dir("session");
         app.session_dir = Some(dir.clone());
-        let local = open(&mut app, WindowKind::Local);
-        play_mut(&mut app, local).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, local).depth = 6;
-        play_mut(&mut app, local).flipped = true;
-        let saved_fen = play(&app, local).game.fen();
-        send(&mut app, local, WindowMessage::SaveSession);
-        play_mut(&mut app, local).game.play_uci("e7e5").unwrap();
-        let current_fen = play(&app, local).game.fen();
-        let lib = open(&mut app, WindowKind::Library);
+        show(&mut app, Screen::Local);
+        app.local.game.play_uci("e2e4").unwrap();
+        app.local.depth = 6;
+        app.local.flipped = true;
+        let saved_fen = app.local.game.fen();
+        send(&mut app, Message::SaveSession);
+        app.local.game.play_uci("e7e5").unwrap();
+        let current_fen = app.local.game.fen();
+        show(&mut app, Screen::Library);
         assert_eq!(app.session_entries.len(), 1);
-        send(&mut app, lib, WindowMessage::RequestResume(0));
-        assert_eq!(library_mut(&mut app, lib).pending_resume, Some(0));
-        send(&mut app, lib, WindowMessage::CancelResume);
-        assert_eq!(library_mut(&mut app, lib).pending_resume, None);
-        assert_eq!(play(&app, local).game.fen(), current_fen);
-        send(&mut app, lib, WindowMessage::RequestResume(0));
-        send(&mut app, lib, WindowMessage::ConfirmResume);
-        assert_eq!(library_mut(&mut app, lib).pending_resume, None);
-        assert_eq!(play(&app, local).game.fen(), saved_fen);
-        assert_eq!(play(&app, local).depth, 6);
-        assert!(play(&app, local).flipped);
-        assert!(!play(&app, local).clock.enabled());
-        assert!(app.settings_error.is_none());
+        send(&mut app, Message::RequestResume(0));
+        assert_eq!(app.pending_resume, Some(0));
+        send(&mut app, Message::CancelResume);
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.screen, Screen::Library);
+        assert_eq!(app.local.game.fen(), current_fen);
+        send(&mut app, Message::RequestResume(0));
+        send(&mut app, Message::ConfirmResume);
+        assert_eq!(app.screen, Screen::Local);
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.local.game.fen(), saved_fen);
+        assert_eq!(app.local.depth, 6);
+        assert!(app.local.flipped);
+        assert!(!app.local.clock.enabled());
+        assert_eq!(app.ui.notice, "Session restored; clock is off");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3795,49 +3711,46 @@ mod tests {
 
     #[test]
     fn promotion_waits_for_choice_and_supports_underpromotion() {
-        let (mut app, sf) = stockfish_app();
-        play_mut(&mut app, sf).game =
+        let mut app = App::default();
+        app.stockfish.game =
             Game::from_pgn(b"[FEN \"7k/P7/5K2/8/8/8/8/8 w - - 0 1\"]\n\n*").unwrap();
-        let before = play(&app, sf).game.fen();
-        send(&mut app, sf, WindowMessage::Drag(Square::A7, Square::A8));
+        let before = app.stockfish.game.fen();
+        send(&mut app, Message::Drag(Square::A7, Square::A8));
+        assert_eq!(app.ui.pending_promotion, Some((Square::A7, Square::A8)));
+        assert_eq!(app.stockfish.game.fen(), before);
+        send(&mut app, Message::Click(Square::F6));
+        assert_eq!(app.stockfish.game.fen(), before);
+        send(&mut app, Message::CancelPromotion);
+        assert_eq!(app.ui.pending_promotion, None);
+        assert_eq!(app.ui.selected, None);
+        send(&mut app, Message::Drag(Square::A7, Square::A8));
+        send(&mut app, Message::Promote(Promotion::Knight));
         assert_eq!(
-            play(&app, sf).ui.pending_promotion,
-            Some((Square::A7, Square::A8))
-        );
-        assert_eq!(play(&app, sf).game.fen(), before);
-        send(&mut app, sf, WindowMessage::Click(Square::F6));
-        assert_eq!(play(&app, sf).game.fen(), before);
-        send(&mut app, sf, WindowMessage::CancelPromotion);
-        assert_eq!(play(&app, sf).ui.pending_promotion, None);
-        assert_eq!(play(&app, sf).ui.selected, None);
-        send(&mut app, sf, WindowMessage::Drag(Square::A7, Square::A8));
-        send(&mut app, sf, WindowMessage::Promote(Promotion::Knight));
-        assert_eq!(
-            play(&app, sf).game.position.piece_on(Square::A8),
+            app.stockfish.game.position.piece_on(Square::A8),
             Some(Role::Knight)
         );
-        assert_eq!(play(&app, sf).ui.pending_promotion, None);
+        assert_eq!(app.ui.pending_promotion, None);
     }
 
     #[test]
     fn text_move_validates_and_plays() {
-        let (mut app, sf) = stockfish_app();
-        send(&mut app, sf, WindowMessage::MoveTextChanged("bad".into()));
-        send(&mut app, sf, WindowMessage::SubmitMove);
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
-        assert!(play(&app, sf).ui.notice.contains("Enter a move"));
-        send(&mut app, sf, WindowMessage::MoveTextChanged("e2e4".into()));
-        send(&mut app, sf, WindowMessage::SubmitMove);
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        assert!(play(&app, sf).ui.move_input.is_empty());
-        assert!(play(&app, sf).ui.busy);
+        let mut app = App::default();
+        send(&mut app, Message::MoveTextChanged("bad".into()));
+        send(&mut app, Message::SubmitMove);
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
+        assert!(app.ui.notice.contains("Enter a move"));
+        send(&mut app, Message::MoveTextChanged("e2e4".into()));
+        send(&mut app, Message::SubmitMove);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.ui.move_input.is_empty());
+        assert!(app.ui.busy);
     }
 
     #[test]
     fn canvas_drag_emits_click_and_drag_at_scaled_coordinates() {
         use iced::widget::canvas::Program;
-        let (app, sf) = stockfish_app();
-        let board = board(&app, sf);
+        let app = App::default();
+        let board = board(&app);
         let mut state = BoardState::default();
         let bounds = Rectangle {
             x: 10.0,
@@ -3854,10 +3767,7 @@ mod tests {
             .update(&mut state, &press, bounds, cursor(from))
             .unwrap();
         let published = action.into_inner().0.unwrap();
-        assert!(
-            matches!(&published, Message::Window(id, WindowMessage::Click(Square::E2)) if *id == sf),
-            "click must target the window that owns the board"
-        );
+        assert!(matches!(published, Message::Click(Square::E2)));
         let motion = canvas::Event::Mouse(mouse::Event::CursorMoved { position: to });
         let _ = board.update(&mut state, &motion, bounds, cursor(to));
         assert!(state.dragging);
@@ -3866,258 +3776,265 @@ mod tests {
             .update(&mut state, &release, bounds, cursor(to))
             .unwrap();
         let published = action.into_inner().0.unwrap();
-        assert!(
-            matches!(&published, Message::Window(id, WindowMessage::Drag(Square::E2, Square::E4)) if *id == sf)
-        );
+        assert!(matches!(published, Message::Drag(Square::E2, Square::E4)));
         assert!(!state.dragging);
         assert!(state.pressed.is_none());
     }
 
     #[test]
     fn game_review_does_not_interrupt_a_live_engine_move() {
-        // In a Play window, a game-review message is ignored outright.
-        let (mut app, sf) = stockfish_app();
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).ui.busy = true;
+        // On a Play screen, a game-review message is ignored outright.
+        let mut app = App::default();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.ui.busy = true;
         let cancel = Arc::new(AtomicBool::new(false));
-        play_mut(&mut app, sf).ui.search_cancel = Some(Arc::clone(&cancel));
-        let generation = play(&app, sf).ui.generation;
-        send(&mut app, sf, WindowMessage::AnalyzeGame);
-        assert!(play(&app, sf).ui.busy);
-        assert_eq!(play(&app, sf).ui.generation, generation);
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        let generation = app.ui.generation;
+        send(&mut app, Message::AnalyzeGame);
+        assert!(app.ui.busy);
+        assert_eq!(app.ui.generation, generation);
         assert!(!cancel.load(Ordering::Relaxed));
-        // In the Analysis window, a busy engine task blocks starting a game review.
-        let an = open(&mut app, WindowKind::Analysis);
-        analysis_mut(&mut app, an).game.play_uci("e2e4").unwrap();
-        analysis_mut(&mut app, an).ui.busy = true;
+        assert!(app.analysis.report.is_none());
+        // On the Analysis screen, a busy engine task blocks starting a game review.
+        show(&mut app, Screen::Analysis);
+        assert!(!app.ui.busy);
+        assert!(cancel.load(Ordering::Relaxed));
+        app.analysis.game.play_uci("e2e4").unwrap();
+        let generation = app.ui.generation;
         let cancel = Arc::new(AtomicBool::new(false));
-        analysis_mut(&mut app, an).ui.search_cancel = Some(Arc::clone(&cancel));
-        let generation = analysis(&app, an).ui.generation;
-        send(&mut app, an, WindowMessage::AnalyzeGame);
-        assert!(analysis(&app, an).ui.busy);
-        assert_eq!(analysis(&app, an).ui.generation, generation);
+        app.ui.busy = true;
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        send(&mut app, Message::AnalyzeGame);
+        assert!(app.ui.busy);
+        assert_eq!(app.ui.generation, generation);
         assert!(!cancel.load(Ordering::Relaxed));
-        assert!(analysis(&app, an).report.is_none());
-        assert!(analysis(&app, an).ui.notice.contains("wait for the engine"));
+        assert!(app.analysis.report.is_none());
+        assert!(app.ui.notice.contains("wait for the engine"));
     }
 
     #[test]
     fn game_report_review_and_cancellation_keep_position_safe() {
         let mut app = App::default();
-        let an = open(&mut app, WindowKind::Analysis);
-        analysis_mut(&mut app, an).game.play_uci("e2e4").unwrap();
-        analysis_mut(&mut app, an).game.play_uci("e7e5").unwrap();
-        let final_fen = analysis(&app, an).game.fen();
-        analysis_mut(&mut app, an).report = Some(sample_report());
-        send(&mut app, an, WindowMessage::ReportMove(0));
-        assert_eq!(analysis(&app, an).game.fen(), Game::default().fen());
-        assert_eq!(
-            analysis(&app, an).ui.hint.as_ref().unwrap().best_move,
-            "d2d4"
-        );
-        assert!(analysis(&app, an).report.is_some());
-        assert!(analysis(&app, an).review.is_some());
-        send(&mut app, an, WindowMessage::Review(2));
-        assert_eq!(analysis(&app, an).game.fen(), final_fen);
-        assert!(analysis(&app, an).review.is_none());
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.game.play_uci("e7e5").unwrap();
+        let final_fen = app.analysis.game.fen();
+        app.analysis.report = Some(sample_report());
+        send(&mut app, Message::ReportMove(0));
+        assert_eq!(app.analysis.game.fen(), Game::default().fen());
+        assert_eq!(app.ui.hint.as_ref().unwrap().best_move, "d2d4");
+        assert!(app.analysis.report.is_some());
+        assert!(app.analysis.review.is_some());
+        send(&mut app, Message::Review(2));
+        assert_eq!(app.analysis.game.fen(), final_fen);
+        assert!(app.analysis.review.is_none());
         // Returning to the latest ply in Analysis starts a fresh position search.
-        assert!(analysis(&app, an).ui.busy);
+        assert!(app.ui.busy);
         let cancel = Arc::new(AtomicBool::new(false));
-        analysis_mut(&mut app, an).ui.search_cancel = Some(Arc::clone(&cancel));
-        analysis_mut(&mut app, an).ui.report_progress = Some(Arc::new(AtomicUsize::new(1)));
-        send(&mut app, an, WindowMessage::CancelAnalysis);
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        app.ui.report_progress = Some(Arc::new(AtomicUsize::new(1)));
+        send(&mut app, Message::CancelAnalysis);
         assert!(cancel.load(Ordering::Relaxed));
-        assert!(analysis(&app, an).ui.report_progress.is_none());
-        assert!(!analysis(&app, an).ui.busy);
-        assert!(analysis(&app, an).ui.hint.is_none());
-        send(&mut app, an, WindowMessage::New);
-        assert!(analysis(&app, an).report.is_none());
-        assert_eq!(analysis(&app, an).game.fen(), Game::default().fen());
-        assert!(analysis(&app, an).game.moves().is_empty());
+        assert!(app.ui.report_progress.is_none());
+        assert!(!app.ui.busy);
+        assert!(app.ui.hint.is_none());
+        send(&mut app, Message::New);
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.analysis.game.fen(), Game::default().fen());
+        assert!(app.analysis.game.moves().is_empty());
     }
 
     #[test]
     fn review_preserves_future_and_blocks_accidental_moves() {
-        let (mut app, sf) = stockfish_app();
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).game.play_uci("e7e5").unwrap();
-        let final_fen = play(&app, sf).game.fen();
-        send(&mut app, sf, WindowMessage::Review(0));
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
-        assert!(play(&app, sf).review.is_some());
-        send(&mut app, sf, WindowMessage::Drag(Square::D2, Square::D4));
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
-        send(&mut app, sf, WindowMessage::Review(1));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        send(&mut app, sf, WindowMessage::Review(2));
-        assert_eq!(play(&app, sf).game.fen(), final_fen);
-        assert!(play(&app, sf).review.is_none());
+        let mut app = App::default();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.stockfish.game.play_uci("e7e5").unwrap();
+        let final_fen = app.stockfish.game.fen();
+        send(&mut app, Message::Review(0));
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
+        assert!(app.stockfish.review.is_some());
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
+        send(&mut app, Message::Review(1));
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        send(&mut app, Message::Review(2));
+        assert_eq!(app.stockfish.game.fen(), final_fen);
+        assert!(app.stockfish.review.is_none());
     }
 
     #[test]
     fn undo_takes_back_human_and_engine_moves_and_cancels_search() {
-        let (mut app, sf) = stockfish_app();
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).game.play_uci("e7e5").unwrap();
+        let mut app = App::default();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.stockfish.game.play_uci("e7e5").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        play_mut(&mut app, sf).ui.search_cancel = Some(Arc::clone(&cancel));
-        play_mut(&mut app, sf).ui.busy = true;
-        let old_generation = play(&app, sf).ui.generation;
-        send(&mut app, sf, WindowMessage::Undo);
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        app.ui.busy = true;
+        let old_generation = app.ui.generation;
+        send(&mut app, Message::Undo);
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
         assert!(cancel.load(Ordering::Relaxed));
-        assert!(!play(&app, sf).ui.busy);
-        assert_ne!(play(&app, sf).ui.generation, old_generation);
+        assert!(!app.ui.busy);
+        assert_ne!(app.ui.generation, old_generation);
         send(
             &mut app,
-            sf,
-            WindowMessage::Engine(old_generation, Err("stale".into())),
+            Message::Engine(old_generation, Err("stale".into())),
         );
-        assert_eq!(play(&app, sf).ui.notice, "Move undone");
+        assert_eq!(app.ui.notice, "Move undone");
     }
 
     #[test]
     fn local_game_endings_and_undo_do_not_start_the_engine() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        send(
-            &mut app,
-            local,
-            WindowMessage::MoveTextChanged("e2e4".into()),
-        );
-        send(&mut app, local, WindowMessage::SubmitMove);
-        send(
-            &mut app,
-            local,
-            WindowMessage::MoveTextChanged("e7e5".into()),
-        );
-        send(&mut app, local, WindowMessage::SubmitMove);
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5"]);
-        assert!(!play(&app, local).ui.busy);
-        send(&mut app, local, WindowMessage::RequestDraw);
-        assert_eq!(
-            play(&app, local).ui.confirmation,
-            Some(Confirmation::AgreeDraw)
-        );
-        send(&mut app, local, WindowMessage::CancelResult);
-        assert!(!play(&app, local).game.is_game_over());
-        send(&mut app, local, WindowMessage::RequestResign);
-        assert_eq!(
-            play(&app, local).ui.confirmation,
-            Some(Confirmation::Resign(Side::White))
-        );
-        send(&mut app, local, WindowMessage::ConfirmResult);
-        assert_eq!(play(&app, local).game.result(), "0-1");
-        send(&mut app, local, WindowMessage::Undo);
-        assert!(!play(&app, local).game.is_game_over());
-        assert_eq!(play(&app, local).game.moves().len(), 2);
-        assert!(!play(&app, local).ui.busy);
-        assert_eq!(play(&app, local).last_archived_pgn, None);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::MoveTextChanged("e2e4".into()));
+        send(&mut app, Message::SubmitMove);
+        send(&mut app, Message::MoveTextChanged("e7e5".into()));
+        send(&mut app, Message::SubmitMove);
+        assert_eq!(app.local.game.moves(), ["e4", "e5"]);
+        assert!(!app.ui.busy);
+        send(&mut app, Message::RequestDraw);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::AgreeDraw));
+        send(&mut app, Message::CancelResult);
+        assert!(!app.local.game.is_game_over());
+        send(&mut app, Message::RequestResign);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::Resign(Side::White)));
+        send(&mut app, Message::ConfirmResult);
+        assert_eq!(app.local.game.result(), "0-1");
+        send(&mut app, Message::Undo);
+        assert!(!app.local.game.is_game_over());
+        assert_eq!(app.local.game.moves().len(), 2);
+        assert!(!app.ui.busy);
+        assert_eq!(app.local.last_archived_pgn, None);
     }
 
     #[test]
     fn fen_input_keeps_game_on_error_and_loads_valid_position() {
-        let (mut app, sf) = stockfish_app();
-        let local = open(&mut app, WindowKind::Local);
-        let original = play(&app, local).game.fen();
-        send(&mut app, local, WindowMessage::FenChanged("bad fen".into()));
-        send(&mut app, local, WindowMessage::LoadFen);
-        assert_eq!(play(&app, local).game.fen(), original);
+        let mut app = App::default();
+        show(&mut app, Screen::Local);
+        let original = app.local.game.fen();
+        send(&mut app, Message::FenChanged("bad fen".into()));
+        send(&mut app, Message::LoadFen);
+        assert_eq!(app.local.game.fen(), original);
         let fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
-        send(&mut app, local, WindowMessage::FenChanged(fen.into()));
-        send(&mut app, local, WindowMessage::LoadFen);
-        assert_eq!(play(&app, local).game.fen(), fen);
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
-        assert_eq!(
-            play(&app, sf).ui.notice,
-            "Choose a piece to see legal moves"
-        );
-        assert!(!play(&app, local).ui.busy);
+        send(&mut app, Message::FenChanged(fen.into()));
+        send(&mut app, Message::LoadFen);
+        assert_eq!(app.local.game.fen(), fen);
+        assert_eq!(app.ui.notice, "FEN loaded as a new game");
+        // The Stockfish session is a different session and keeps its own board.
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
+        assert!(!app.ui.busy);
     }
 
     #[test]
     fn local_clock_blocks_paused_moves_switches_and_pauses_for_review() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        send(
-            &mut app,
-            local,
-            WindowMessage::ClockPreset(ClockPreset::ThreePlusTwo),
-        );
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        assert!(play(&app, local).game.moves().is_empty());
-        send(&mut app, local, WindowMessage::ClockToggle);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
-        assert_eq!(play(&app, local).clock.running_side(), Some(Side::Black));
-        send(&mut app, local, WindowMessage::Review(0));
-        assert_eq!(play(&app, local).clock.running_side(), None);
-        send(&mut app, local, WindowMessage::Review(1));
-        assert_eq!(play(&app, local).clock.running_side(), None);
-        send(&mut app, local, WindowMessage::Undo);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::ClockPreset(ClockPreset::ThreePlusTwo));
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert!(app.local.game.moves().is_empty());
+        send(&mut app, Message::ClockToggle);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.local.game.moves(), ["e4"]);
+        assert_eq!(app.local.clock.running_side(), Some(Side::Black));
+        send(&mut app, Message::Review(0));
+        assert_eq!(app.local.clock.running_side(), None);
+        send(&mut app, Message::Review(1));
+        assert_eq!(app.local.clock.running_side(), None);
+        send(&mut app, Message::Undo);
         assert_eq!(
-            play(&app, local).clock.remaining(Side::White),
+            app.local.clock.remaining(Side::White),
             Duration::from_secs(180)
         );
-        assert_eq!(play(&app, local).clock.running_side(), None);
+        assert_eq!(app.local.clock.running_side(), None);
     }
 
     #[test]
     fn clock_flags_before_accepting_a_late_move() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        play_mut(&mut app, local).clock = Clock::new(ClockPreset::ThreePlusTwo);
-        play_mut(&mut app, local)
+        show(&mut app, Screen::Local);
+        app.local.clock = Clock::new(ClockPreset::ThreePlusTwo);
+        app.local
             .clock
             .start(Side::White, Instant::now() - Duration::from_secs(181));
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        assert!(play(&app, local).game.moves().is_empty());
-        assert_eq!(play(&app, local).game.result(), "0-1");
-        assert!(play(&app, local).game.is_game_over());
-        assert!(play(&app, local).ui.notice.contains("ran out of time"));
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert!(app.local.game.moves().is_empty());
+        assert_eq!(app.local.game.result(), "0-1");
+        assert!(app.local.game.is_game_over());
+        assert!(app.ui.notice.contains("ran out of time"));
     }
 
     #[test]
     fn update_result_is_independent_of_game_state() {
-        let (mut app, sf) = stockfish_app();
+        let mut app = App::default();
         app.update_checking = true;
-        let _ = app.update(Message::UpdateChecked(Ok(UpdateStatus::Available(
-            "1.0.0".into(),
-        ))));
+        send(
+            &mut app,
+            Message::UpdateChecked(Ok(UpdateStatus::Available("1.0.0".into()))),
+        );
         assert!(!app.update_checking);
         assert!(matches!(
             app.update_status,
             Some(Ok(UpdateStatus::Available(_)))
         ));
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
     }
 
     #[test]
-    fn separate_windows_keep_their_own_games_and_engine_tasks() {
+    fn switching_screens_keeps_engine_tasks_scoped() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).ui.busy = true;
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.ui.busy = true;
         let cancel = Arc::new(AtomicBool::new(false));
-        play_mut(&mut app, sf).ui.search_cancel = Some(Arc::clone(&cancel));
-        let sf_generation = play(&app, sf).ui.generation;
-        // Work in the Local and Analysis windows must not disturb the Stockfish search.
-        let local = open(&mut app, WindowKind::Local);
-        send(&mut app, local, WindowMessage::Drag(Square::D2, Square::D4));
-        let an = open(&mut app, WindowKind::Analysis);
-        send(&mut app, an, WindowMessage::Drag(Square::G1, Square::F3));
-        assert!(play(&app, sf).ui.busy);
-        assert!(!cancel.load(Ordering::Relaxed));
-        assert_eq!(play(&app, sf).ui.generation, sf_generation);
-        assert_eq!(play(&app, local).game.moves(), ["d4"]);
-        assert_eq!(analysis(&app, an).game.moves(), ["Nf3"]);
-        assert!(analysis(&app, an).ui.busy);
-        // A result tagged with the Stockfish window is applied there only.
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        let stockfish_generation = app.ui.generation;
+        // Leaving Stockfish cancels its search and clears the transient task state.
+        show(&mut app, Screen::Local);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.ui.busy);
+        assert_ne!(app.ui.generation, stockfish_generation);
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.local.game.moves(), ["d4"]);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        // Analysis runs its own search; a late Stockfish result is stale and ignored.
+        show(&mut app, Screen::Analysis);
+        let local_generation = app.ui.generation;
+        send(&mut app, Message::Drag(Square::G1, Square::F3));
+        assert_eq!(app.analysis.game.moves(), ["Nf3"]);
+        assert!(app.ui.busy);
         send(
             &mut app,
-            sf,
-            WindowMessage::Engine(
-                sf_generation,
+            Message::Engine(stockfish_generation, Ok(hint("e7e5"))),
+        );
+        assert!(app.ui.busy);
+        assert!(app.ui.hint.is_none());
+        assert_eq!(app.analysis.game.moves(), ["Nf3"]);
+        // While on a Play screen, an Analysis-scoped report or engine result is not applied.
+        show(&mut app, Screen::Local);
+        let playback_generation = app.ui.generation;
+        assert_ne!(playback_generation, local_generation);
+        send(
+            &mut app,
+            Message::Engine(playback_generation, Ok(hint("e7e5"))),
+        );
+        send(
+            &mut app,
+            Message::Report(playback_generation, Ok(sample_report())),
+        );
+        assert!(app.ui.hint.is_none());
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.analysis.game.moves(), ["Nf3"]);
+        // Returning to Stockfish restarts its pending engine reply at the new generation.
+        show(&mut app, Screen::Stockfish);
+        assert!(app.ui.busy);
+        let restarted_generation = app.ui.generation;
+        assert_ne!(restarted_generation, stockfish_generation);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert_eq!(app.local.game.moves(), ["d4"]);
+        send(
+            &mut app,
+            Message::Engine(
+                restarted_generation,
                 Ok(Analysis {
                     best_move: "e7e5".into(),
                     score: "0.20".into(),
@@ -4125,116 +4042,109 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(play(&app, sf).game.moves(), ["e4", "e5"]);
-        assert!(!play(&app, sf).ui.busy);
-        // Analysis never auto-plays the engine's suggestion and keeps waiting.
-        assert_eq!(analysis(&app, an).game.moves(), ["Nf3"]);
-        assert!(analysis(&app, an).ui.hint.is_none());
-        assert!(analysis(&app, an).ui.busy);
+        assert_eq!(app.stockfish.game.moves(), ["e4", "e5"]);
+        assert!(!app.ui.busy);
+        assert_eq!(app.local.game.moves(), ["d4"]);
+        assert_eq!(app.analysis.game.moves(), ["Nf3"]);
     }
 
     #[test]
     fn completed_games_are_archived_once_and_open_for_analysis() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
+        show(&mut app, Screen::Local);
         let dir = temp_dir("history");
         app.archive_dir = Some(dir.clone());
-        play_mut(&mut app, local).game.play_uci("e2e4").unwrap();
-        send(&mut app, local, WindowMessage::RequestDraw);
-        send(&mut app, local, WindowMessage::ConfirmResult);
-        send(&mut app, local, WindowMessage::Flip);
+        app.local.game.play_uci("e2e4").unwrap();
+        send(&mut app, Message::RequestDraw);
+        send(&mut app, Message::ConfirmResult);
+        send(&mut app, Message::Flip);
         assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
-        let lib = open(&mut app, WindowKind::Library);
+        show(&mut app, Screen::Library);
         assert_eq!(app.archive_entries.len(), 1);
-        send(&mut app, lib, WindowMessage::OpenArchived(0));
-        let an = app
-            .window_id(WindowKind::Analysis)
-            .expect("opening an archived game must open the Analysis window");
-        assert_eq!(analysis(&app, an).game.result(), "1/2-1/2");
-        assert_eq!(
-            analysis(&app, an).ui.notice,
-            "Archived game loaded for analysis"
-        );
-        // The Library window stays a Library; History is not part of any board window.
-        assert_eq!(app.windows[&lib].kind(), WindowKind::Library);
+        send(&mut app, Message::OpenArchived(0));
+        assert_eq!(app.screen, Screen::Analysis);
+        assert_eq!(app.analysis.game.result(), "1/2-1/2");
+        assert_eq!(app.ui.notice, "Archived game loaded for analysis");
+        assert_eq!(app.library_tab, LibraryTab::History);
         // The archived game is an Analysis copy; the live Local game is still over.
-        send(&mut app, an, WindowMessage::Undo);
-        assert!(!analysis(&app, an).game.is_game_over());
-        assert!(play(&app, local).game.is_game_over());
-        // The Local window still owns its own (finished) game and orientation.
-        assert_eq!(app.window_id(WindowKind::Local), Some(local));
-        assert!(play(&app, local).flipped);
+        send(&mut app, Message::Undo);
+        assert!(!app.analysis.game.is_game_over());
+        assert!(app.local.game.is_game_over());
+        show(&mut app, Screen::Local);
+        assert!(app.local.game.is_game_over());
+        assert!(app.local.flipped);
+        assert_eq!(app.ui.notice, "Game over: 1/2-1/2");
         assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn all_windows_construct_at_narrow_and_maximized_sizes() {
+    fn all_screens_construct_at_narrow_and_maximized_sizes() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        let lib = open(&mut app, WindowKind::Library);
         let sizes = [
             Size::new(520.0, 500.0),
+            Size::new(900.0, 700.0),
             Size::new(1200.0, 800.0),
             Size::new(1920.0, 1080.0),
         ];
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).game.play_uci("e7e5").unwrap();
-        play_mut(&mut app, local).game.play_uci("d2d4").unwrap();
-        analysis_mut(&mut app, an).game.play_uci("e2e4").unwrap();
-        analysis_mut(&mut app, an).report = Some(sample_report());
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.stockfish.game.play_uci("e7e5").unwrap();
+        app.local.game.play_uci("d2d4").unwrap();
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.report = Some(sample_report());
         for size in sizes {
-            for id in [sf, local, an] {
-                for tab in [PanelTab::Moves, PanelTab::Actions, PanelTab::Position] {
-                    set_panel_tab(&mut app, id, tab);
-                    let _ = app.layout(id, size);
-                }
-            }
-            for tab in [LibraryTab::History, LibraryTab::Settings] {
-                library_mut(&mut app, lib).tab = tab;
-                let _ = app.layout(lib, size);
-            }
-            // Confirmation prompts in each board window.
-            for (id, confirmation) in [
-                (sf, Confirmation::Resign(Side::White)),
-                (local, Confirmation::AgreeDraw),
-                (an, Confirmation::ReplaceAnalysis),
-            ] {
-                match app.windows.get_mut(&id) {
-                    Some(WindowState::Stockfish(w) | WindowState::Local(w)) => {
-                        w.ui.confirmation = Some(confirmation)
+            for screen in Screen::ALL {
+                app.screen = screen;
+                match screen {
+                    Screen::Stockfish | Screen::Local | Screen::Analysis => {
+                        for tab in [PanelTab::Moves, PanelTab::Actions, PanelTab::Position] {
+                            app.ui.panel_tab = tab;
+                            let _ = app.view();
+                            let _ = app.layout(size);
+                        }
                     }
-                    Some(WindowState::Analysis(w)) => w.ui.confirmation = Some(confirmation),
-                    _ => unreachable!(),
-                }
-                for tab in [PanelTab::Moves, PanelTab::Actions] {
-                    set_panel_tab(&mut app, id, tab);
-                    let _ = app.layout(id, size);
-                }
-                match app.windows.get_mut(&id) {
-                    Some(WindowState::Stockfish(w) | WindowState::Local(w)) => {
-                        w.ui.confirmation = None
+                    Screen::Library => {
+                        for tab in [LibraryTab::History, LibraryTab::Settings] {
+                            app.library_tab = tab;
+                            let _ = app.layout(size);
+                        }
                     }
-                    Some(WindowState::Analysis(w)) => w.ui.confirmation = None,
-                    _ => unreachable!(),
                 }
             }
-            // Promotion overlay, pending incoming game, pending resume and update status.
-            play_mut(&mut app, sf).ui.pending_promotion = Some((Square::A7, Square::A8));
-            analysis_mut(&mut app, an).pending_replace = Some(PendingCopy {
+            // Confirmation prompts on each board screen.
+            app.screen = Screen::Stockfish;
+            app.ui.panel_tab = PanelTab::Actions;
+            app.ui.confirmation = Some(Confirmation::Resign(Side::White));
+            let _ = app.layout(size);
+            app.screen = Screen::Local;
+            app.ui.confirmation = Some(Confirmation::AgreeDraw);
+            let _ = app.layout(size);
+            app.ui.confirmation = None;
+            // Promotion overlay on Stockfish.
+            app.screen = Screen::Stockfish;
+            app.ui.panel_tab = PanelTab::Moves;
+            app.ui.pending_promotion = Some((Square::A7, Square::A8));
+            let _ = app.layout(size);
+            app.ui.pending_promotion = None;
+            // Incoming game prompt on Analysis, on both tabs.
+            app.screen = Screen::Analysis;
+            app.pending_replace = Some(PendingCopy {
                 game: Game::default(),
                 flipped: true,
             });
-            analysis_mut(&mut app, an).ui.confirmation = Some(Confirmation::ReplaceAnalysis);
-            library_mut(&mut app, lib).pending_resume = Some(0);
-            library_mut(&mut app, lib).tab = LibraryTab::History;
-            set_panel_tab(&mut app, sf, PanelTab::Moves);
-            set_panel_tab(&mut app, an, PanelTab::Moves);
-            for id in [sf, an, lib] {
-                let _ = app.layout(id, size);
+            app.ui.confirmation = Some(Confirmation::ReplaceAnalysis);
+            for tab in [PanelTab::Moves, PanelTab::Actions] {
+                app.ui.panel_tab = tab;
+                let _ = app.layout(size);
             }
+            app.pending_replace = None;
+            app.ui.confirmation = None;
+            // Resume prompt and update states in Library.
+            app.screen = Screen::Library;
+            app.library_tab = LibraryTab::History;
+            app.pending_resume = Some(0);
+            let _ = app.layout(size);
+            app.pending_resume = None;
             for status in [
                 None,
                 Some(Ok(UpdateStatus::Available("1.0.0".into()))),
@@ -4242,28 +4152,22 @@ mod tests {
                 Some(Err("offline".into())),
             ] {
                 app.update_status = status;
-                library_mut(&mut app, lib).tab = LibraryTab::Settings;
-                let _ = app.layout(lib, size);
+                app.library_tab = LibraryTab::Settings;
+                let _ = app.layout(size);
             }
-            play_mut(&mut app, sf).ui.pending_promotion = None;
-            analysis_mut(&mut app, an).pending_replace = None;
-            analysis_mut(&mut app, an).ui.confirmation = None;
-            library_mut(&mut app, lib).pending_resume = None;
-            // Unknown/closing window ids render a harmless fallback.
-            let _ = app.layout(window::Id::unique(), size);
         }
+        app.update_status = None;
     }
 
     #[test]
     fn engine_reply_is_applied_and_error_is_shown() {
-        let (mut app, sf) = stockfish_app();
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).ui.busy = true;
-        let generation = play(&app, sf).ui.generation;
+        let mut app = App::default();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.ui.busy = true;
+        let generation = app.ui.generation;
         send(
             &mut app,
-            sf,
-            WindowMessage::Engine(
+            Message::Engine(
                 generation,
                 Ok(Analysis {
                     best_move: "e7e5".into(),
@@ -4272,912 +4176,775 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(play(&app, sf).game.moves(), ["e4", "e5"]);
-        assert!(!play(&app, sf).ui.busy);
+        assert_eq!(app.stockfish.game.moves(), ["e4", "e5"]);
+        assert!(!app.ui.busy);
         send(
             &mut app,
-            sf,
-            WindowMessage::Engine(generation, Err("engine unavailable".into())),
+            Message::Engine(generation, Err("engine unavailable".into())),
         );
-        assert_eq!(play(&app, sf).ui.notice, "engine unavailable");
+        assert_eq!(app.ui.notice, "engine unavailable");
     }
 
-    // ----- F1 invariants, addressed to native windows -----
+    // ----- F4: screens, identity and single-window transitions -----
 
     #[test]
-    fn board_clicks_and_panel_fields_read_the_same_window_state() {
+    fn board_clicks_and_panel_fields_read_the_same_state() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        send(&mut app, local, WindowMessage::Click(Square::E2));
-        assert_eq!(play(&app, local).ui.selected, Some(Square::E2));
-        assert!(play(&app, local)
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Click(Square::E2));
+        assert_eq!(app.ui.selected, Some(Square::E2));
+        assert!(app
+            .local
             .game
             .legal_targets(Square::E2)
             .contains(&Square::E4));
-        send(&mut app, local, WindowMessage::Click(Square::E4));
-        assert_eq!(play(&app, local).ui.selected, None);
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
-        assert_eq!(play(&app, local).full_game().numbered_moves(), ["1. e4"]);
-        assert_eq!(play(&app, local).ui.notice, "Black to move");
-        // The move belongs to the Local window; the Stockfish window is untouched.
-        assert!(play(&app, sf).game.moves().is_empty());
-        assert_eq!(
-            play(&app, sf).ui.notice,
-            "Choose a piece to see legal moves"
-        );
+        send(&mut app, Message::Click(Square::E4));
+        assert_eq!(app.ui.selected, None);
+        assert_eq!(app.local.game.moves(), ["e4"]);
+        assert_eq!(app.local.full_game().numbered_moves(), ["1. e4"]);
+        assert_eq!(app.ui.notice, "Black to move");
+        // The move belongs to the Local session; the other sessions are untouched.
+        assert!(app.stockfish.game.moves().is_empty());
+        assert!(app.analysis.game.moves().is_empty());
     }
 
     #[test]
-    fn stockfish_and_local_windows_keep_independent_moves_clocks_and_orientation() {
+    fn stockfish_local_and_analysis_sessions_stay_independent() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        assert!(play(&app, sf).ui.busy);
-        send(&mut app, sf, WindowMessage::Flip);
-        assert!(play(&app, sf).flipped);
-        // The Local window is untouched by Stockfish activity.
-        assert!(play(&app, local).game.moves().is_empty());
-        assert!(!play(&app, local).flipped);
-        assert!(!play(&app, local).ui.busy);
-        assert!(!play(&app, local).clock.enabled());
-        // Local window: own game, orientation and clock.
-        send(&mut app, local, WindowMessage::Flip);
-        send(
-            &mut app,
-            local,
-            WindowMessage::ClockPreset(ClockPreset::ThreePlusTwo),
-        );
-        send(&mut app, local, WindowMessage::ClockToggle);
-        send(&mut app, local, WindowMessage::Drag(Square::D2, Square::D4));
-        assert_eq!(play(&app, local).game.moves(), ["d4"]);
-        assert!(play(&app, local).flipped);
-        assert!(play(&app, local).clock.enabled());
-        assert_eq!(play(&app, local).clock.running_side(), Some(Side::Black));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        assert!(play(&app, sf).flipped);
-        assert!(!play(&app, sf).clock.enabled());
-        // A global tick drives the Local clock only and leaves Stockfish thinking.
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.ui.busy);
+        send(&mut app, Message::Flip);
+        assert!(app.stockfish.flipped);
+        // Switching to Local cancels the Stockfish search but keeps its game.
+        show(&mut app, Screen::Local);
+        assert!(!app.ui.busy);
+        assert!(app.local.game.moves().is_empty());
+        assert!(!app.local.flipped);
+        assert!(!app.local.clock.enabled());
+        send(&mut app, Message::Flip);
+        send(&mut app, Message::ClockPreset(ClockPreset::ThreePlusTwo));
+        send(&mut app, Message::ClockToggle);
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.local.game.moves(), ["d4"]);
+        assert!(app.local.flipped);
+        assert!(app.local.clock.enabled());
+        assert_eq!(app.local.clock.running_side(), Some(Side::Black));
+        // A global tick drives the Local clock on the Local screen only.
         let _ = app.subscription();
         let _ = app.update(Message::Tick);
-        assert_eq!(play(&app, local).clock.running_side(), Some(Side::Black));
-        assert!(play(&app, local).clock.remaining(Side::Black) <= Duration::from_secs(180));
-        assert!(play(&app, sf).ui.busy);
-        send(&mut app, local, WindowMessage::ClockToggle);
-        assert_eq!(play(&app, local).clock.running_side(), None);
-        let _ = app.update(Message::Tick);
-        assert_eq!(play(&app, local).clock.running_side(), None);
-        let _ = app.subscription();
+        assert_eq!(app.local.clock.running_side(), Some(Side::Black));
+        assert!(app.local.clock.remaining(Side::Black) <= Duration::from_secs(180));
+        // Leaving Local pauses its clock and keeps its remaining time.
+        send(&mut app, Message::ClockToggle);
+        assert_eq!(app.local.clock.running_side(), None);
+        send(&mut app, Message::ClockToggle);
+        assert_eq!(app.local.clock.running_side(), Some(Side::Black));
+        send(&mut app, Message::Tick);
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(app.local.clock.running_side(), None);
+        assert!(app.local.clock.enabled());
+        assert_eq!(app.local.game.moves(), ["d4"]);
+        assert!(app.local.flipped);
+        // Returning to Stockfish restarts the engine reply and keeps its flip.
+        assert!(app.ui.busy);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.stockfish.flipped);
+        assert_eq!(app.stockfish.clock.running_side(), None);
     }
 
     #[test]
     fn play_as_only_resets_an_unstarted_game() {
-        let (mut app, sf) = stockfish_app();
-        let local = open(&mut app, WindowKind::Local);
+        let mut app = App::default();
         // Selecting the current side again is never a reset.
-        send(&mut app, sf, WindowMessage::Player(Player::White));
-        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        send(&mut app, sf, WindowMessage::Player(Player::White));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
+        send(&mut app, Message::Player(Player::White));
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        send(&mut app, Message::Player(Player::White));
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
         // A started game refuses a side change instead of silently discarding it.
-        send(&mut app, sf, WindowMessage::Player(Player::Black));
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        assert_eq!(play(&app, sf).player, Player::White);
-        assert!(!play(&app, sf).flipped);
-        assert!(play(&app, sf).ui.notice.contains("new game"));
-        // Player messages only apply to the Stockfish window.
-        send(&mut app, local, WindowMessage::Player(Player::Black));
-        assert_eq!(play(&app, local).player, Player::White);
-        assert!(!play(&app, local).flipped);
-        assert_eq!(
-            play(&app, local).ui.notice,
-            "Choose a piece to see legal moves"
-        );
+        send(&mut app, Message::Player(Player::Black));
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert_eq!(app.stockfish.player, Player::White);
+        assert!(!app.stockfish.flipped);
+        assert!(app.ui.notice.contains("new game"));
+        // On the Local screen side selection does not exist and is ignored.
+        show(&mut app, Screen::Local);
+        let notice = app.ui.notice.clone();
+        send(&mut app, Message::Player(Player::Black));
+        assert_eq!(app.local.player, Player::White);
+        assert!(!app.local.flipped);
+        assert_eq!(app.ui.notice, notice);
     }
 
     #[test]
     fn play_as_change_before_the_first_move_starts_a_fresh_game() {
-        let (mut app, sf) = stockfish_app();
-        send(&mut app, sf, WindowMessage::Player(Player::Black));
-        assert_eq!(play(&app, sf).player, Player::Black);
-        assert!(play(&app, sf).flipped);
-        assert!(play(&app, sf).game.moves().is_empty());
-        assert_eq!(play(&app, sf).game.fen(), Game::default().fen());
-        assert!(play(&app, sf).ui.busy, "Stockfish moves first as White");
-        let old_generation = play(&app, sf).ui.generation;
-        send(&mut app, sf, WindowMessage::Player(Player::White));
-        assert_eq!(play(&app, sf).player, Player::White);
-        assert!(!play(&app, sf).flipped);
-        assert!(!play(&app, sf).ui.busy);
-        assert_ne!(play(&app, sf).ui.generation, old_generation);
-        assert!(play(&app, sf).game.moves().is_empty());
-        assert!(play(&app, sf).ui.notice.contains("you play White"));
+        let mut app = App::default();
+        send(&mut app, Message::Player(Player::Black));
+        assert_eq!(app.stockfish.player, Player::Black);
+        assert!(app.stockfish.flipped);
+        assert!(app.stockfish.game.moves().is_empty());
+        assert_eq!(app.stockfish.game.fen(), Game::default().fen());
+        assert!(app.ui.busy, "Stockfish moves first as White");
+        let old_generation = app.ui.generation;
+        send(&mut app, Message::Player(Player::White));
+        assert_eq!(app.stockfish.player, Player::White);
+        assert!(!app.stockfish.flipped);
+        assert!(!app.ui.busy);
+        assert_ne!(app.ui.generation, old_generation);
+        assert!(app.stockfish.game.moves().is_empty());
+        assert!(app.ui.notice.contains("you play White"));
     }
 
     #[test]
-    fn copy_to_analysis_opens_or_reuses_the_analysis_window_and_confirms_there() {
+    fn copy_to_analysis_switches_screen_and_confirms_there() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, local, WindowMessage::Drag(Square::E7, Square::E5));
-        send(&mut app, local, WindowMessage::Drag(Square::D2, Square::D4));
-        send(&mut app, local, WindowMessage::Flip);
-        assert!(app.window_id(WindowKind::Analysis).is_none());
-        // The first copy opens the Analysis window and delivers the line immediately.
-        send(&mut app, local, WindowMessage::CopyToAnalysis);
-        let an = app
-            .window_id(WindowKind::Analysis)
-            .expect("copy must open the Analysis window");
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4"]);
-        assert!(analysis(&app, an).flipped);
-        assert!(analysis(&app, an).ui.confirmation.is_none());
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5", "d4"]);
-        // Analysis works on its own line; a second copy must ask inside Analysis.
-        send(&mut app, an, WindowMessage::Drag(Square::E5, Square::D4));
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4", "exd4"]);
-        assert!(analysis(&app, an).ui.busy);
-        send(&mut app, local, WindowMessage::Drag(Square::C7, Square::C5));
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5", "d4", "c5"]);
-        send(&mut app, local, WindowMessage::CopyToAnalysis);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        send(&mut app, Message::Drag(Square::E7, Square::E5));
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        send(&mut app, Message::Flip);
+        // Analysis is a separate session; the first copy switches there immediately.
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.screen, Screen::Analysis);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4"]);
+        assert!(app.analysis.flipped);
+        assert!(app.ui.confirmation.is_none());
         assert_eq!(
-            app.window_id(WindowKind::Analysis),
-            Some(an),
-            "existing Analysis window is reused"
+            app.ui.notice,
+            "Game copied from Play — this screen is independent from your Play games"
         );
+        assert_eq!(app.local.game.moves(), ["e4", "e5", "d4"]);
+        // Analysis works on its own line; a second copy must be confirmed here.
+        send(&mut app, Message::Drag(Square::E5, Square::D4));
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        assert!(app.ui.busy);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::C7, Square::C5));
+        assert_eq!(app.local.game.moves(), ["e4", "e5", "d4", "c5"]);
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.screen, Screen::Analysis);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::ReplaceAnalysis));
         assert_eq!(
-            analysis(&app, an).ui.confirmation,
-            Some(Confirmation::ReplaceAnalysis)
-        );
-        assert_eq!(
-            analysis(&app, an)
-                .pending_replace
-                .as_ref()
-                .unwrap()
-                .game
-                .moves(),
+            app.pending_replace.as_ref().unwrap().game.moves(),
             ["e4", "e5", "d4", "c5"]
         );
-        // The question lives only in the banner; the status line stays neutral.
+        // The question lives only in the prompt banner; the status line stays neutral.
         assert_eq!(
-            analysis(&app, an).ui.notice,
+            app.ui.notice,
             "Incoming game from Play — waiting for your decision"
         );
-        assert!(!analysis(&app, an)
-            .ui
-            .notice
-            .contains("Replace the Analysis board"));
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4", "exd4"]);
-        // The prompt lives in Analysis and blocks its board.
-        send(&mut app, an, WindowMessage::Drag(Square::D2, Square::D3));
-        assert_eq!(
-            analysis(&app, an).ui.confirmation,
-            Some(Confirmation::ReplaceAnalysis)
-        );
-        assert!(analysis(&app, an).ui.notice.contains("incoming game"));
-        // Cancel in the Play window does not answer the Analysis prompt.
-        send(&mut app, local, WindowMessage::CancelResult);
-        assert_eq!(
-            analysis(&app, an).ui.confirmation,
-            Some(Confirmation::ReplaceAnalysis)
-        );
-        send(&mut app, an, WindowMessage::CancelResult);
-        assert!(analysis(&app, an).ui.confirmation.is_none());
-        assert!(analysis(&app, an).pending_replace.is_none());
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4", "exd4"]);
-        // Confirming in Analysis replaces only the Analysis board.
-        send(&mut app, local, WindowMessage::CopyToAnalysis);
-        send(&mut app, an, WindowMessage::ConfirmResult);
-        assert!(analysis(&app, an).ui.confirmation.is_none());
-        assert!(analysis(&app, an).pending_replace.is_none());
-        assert!(analysis(&app, an).ui.hint.is_none());
-        assert!(!analysis(&app, an).ui.busy);
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4", "c5"]);
-        assert!(analysis(&app, an).review.is_none());
-        assert!(analysis(&app, an).report.is_none());
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5", "d4", "c5"]);
+        assert!(!app.ui.notice.contains("Replace the Analysis board"));
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        // The prompt blocks the Analysis board until it is answered.
+        send(&mut app, Message::Drag(Square::D2, Square::D3));
+        assert_eq!(app.ui.confirmation, Some(Confirmation::ReplaceAnalysis));
+        assert!(app.ui.notice.contains("incoming game"));
+        // Cancelling keeps the Analysis line as it was.
+        send(&mut app, Message::CancelResult);
+        assert!(app.ui.confirmation.is_none());
+        assert!(app.pending_replace.is_none());
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        // Leaving the screen dismisses the prompt without changing either session.
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::ReplaceAnalysis));
+        show(&mut app, Screen::Local);
+        assert!(app.ui.confirmation.is_none());
+        assert!(app.pending_replace.is_none());
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "exd4"]);
+        // Confirming replaces only the Analysis board with the Play line.
+        send(&mut app, Message::CopyToAnalysis);
+        send(&mut app, Message::ConfirmResult);
+        assert_eq!(app.screen, Screen::Analysis);
+        assert!(app.ui.confirmation.is_none());
+        assert!(app.pending_replace.is_none());
+        assert!(app.ui.hint.is_none());
+        assert!(!app.ui.busy);
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5", "d4", "c5"]);
+        assert!(app.analysis.review.is_none());
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.local.game.moves(), ["e4", "e5", "d4", "c5"]);
     }
 
     #[test]
-    fn closing_windows_cancels_tasks_keeps_other_windows_and_exits_on_last() {
+    fn switching_screens_preserves_each_session_and_clears_transient_state() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let an = open(&mut app, WindowKind::Analysis);
-        let lib = open(&mut app, WindowKind::Library);
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        play_mut(&mut app, sf).ui.busy = true;
-        play_mut(&mut app, sf).ui.selected = Some(Square::D2);
-        let sf_cancel = Arc::new(AtomicBool::new(false));
-        play_mut(&mut app, sf).ui.search_cancel = Some(Arc::clone(&sf_cancel));
-        analysis_mut(&mut app, an).game.play_uci("d2d4").unwrap();
-        analysis_mut(&mut app, an).ui.busy = true;
-        analysis_mut(&mut app, an).ui.report_progress = Some(Arc::new(AtomicUsize::new(3)));
-        let an_cancel = Arc::new(AtomicBool::new(false));
-        analysis_mut(&mut app, an).ui.search_cancel = Some(Arc::clone(&an_cancel));
-        // Closing the Library window never touches the games.
-        let _ = app.update(Message::WindowCloseRequested(lib));
-        assert!(!app.windows.contains_key(&lib));
-        assert!(!app.exit_requested);
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        let _ = app.update(Message::WindowClosed(lib));
-        assert!(!app.exit_requested);
-        // Closing Analysis cancels its running task and drops only its state.
-        let _ = app.update(Message::WindowCloseRequested(an));
-        assert!(an_cancel.load(Ordering::Relaxed));
-        assert!(!app.windows.contains_key(&an));
-        assert!(!app.exit_requested);
-        assert_eq!(play(&app, sf).game.moves(), ["e4"]);
-        assert!(play(&app, sf).ui.busy);
-        assert_eq!(play(&app, sf).ui.selected, Some(Square::D2));
-        assert!(!sf_cancel.load(Ordering::Relaxed));
-        // A late result addressed to the closed Analysis window is ignored.
-        send(&mut app, an, WindowMessage::Report(0, Ok(sample_report())));
-        assert!(!app.windows.contains_key(&an));
-        assert_eq!(app.windows.len(), 1);
-        // Closing the last window cancels its task and requests application exit.
-        let _ = app.update(Message::WindowCloseRequested(sf));
-        assert!(sf_cancel.load(Ordering::Relaxed));
-        assert!(app.windows.is_empty());
-        assert!(app.exit_requested);
-        // Late engine results and duplicate notifications are harmless.
-        send(
-            &mut app,
-            sf,
-            WindowMessage::Engine(
-                0,
-                Ok(Analysis {
-                    best_move: "e7e5".into(),
-                    score: "0".into(),
-                    depth: 1,
-                }),
-            ),
-        );
-        assert!(app.windows.is_empty());
-        let _ = app.update(Message::WindowClosed(sf));
-        let _ = app.update(Message::WindowCloseRequested(an));
-        assert!(app.windows.is_empty());
-        assert!(app.exit_requested);
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.ui.selected = Some(Square::D2);
+        app.ui.pending_promotion = Some((Square::A7, Square::A8));
+        app.ui.confirmation = Some(Confirmation::Resign(Side::White));
+        app.ui.hint = Some(hint("d2d4"));
+        app.ui.panel_tab = PanelTab::Position;
+        app.ui.notice = "Thinking…".into();
+        app.pending_resume = Some(0);
+        let generation = app.ui.generation;
+        show(&mut app, Screen::Local);
+        assert_eq!(app.ui.selected, None);
+        assert_eq!(app.ui.pending_promotion, None);
+        assert_eq!(app.ui.confirmation, None);
+        assert!(app.ui.hint.is_none());
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.ui.panel_tab, PanelTab::Moves);
+        assert_ne!(app.ui.generation, generation);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.local.game.moves().is_empty());
+        // Analysis with a pending incoming game: leaving drops the prompt, not the line.
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("d2d4").unwrap();
+        app.pending_replace = Some(PendingCopy {
+            game: Game::default(),
+            flipped: true,
+        });
+        app.ui.confirmation = Some(Confirmation::ReplaceAnalysis);
+        show(&mut app, Screen::Library);
+        assert!(app.pending_replace.is_none());
+        assert_eq!(app.ui.confirmation, None);
+        assert_eq!(app.analysis.game.moves(), ["d4"]);
+        // History loads its lists when Library is entered.
+        assert_eq!(app.library_tab, LibraryTab::History);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        // Back to Stockfish: session intact, engine reply restarted.
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.ui.busy);
+        assert_eq!(app.ui.notice, "Stockfish is thinking…");
+        assert!(app.local.game.moves().is_empty());
     }
 
     #[test]
-    fn opening_an_already_open_window_reuses_its_id() {
+    fn navigating_to_the_active_screen_is_a_noop() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        assert_eq!(app.windows.len(), 1);
-        let _ = app.update(Message::OpenWindow(WindowKind::Stockfish));
-        assert_eq!(app.window_id(WindowKind::Stockfish), Some(sf));
-        assert_eq!(app.windows.len(), 1);
-        play_mut(&mut app, sf).ui.selected = Some(Square::E2);
-        let _ = app.update(Message::OpenWindow(WindowKind::Stockfish));
-        assert_eq!(play(&app, sf).ui.selected, Some(Square::E2));
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        let an_again = open(&mut app, WindowKind::Analysis);
-        assert_eq!(an, an_again);
-        let lib = open(&mut app, WindowKind::Library);
-        let lib_again = open(&mut app, WindowKind::Library);
-        assert_eq!(lib, lib_again);
-        assert_eq!(app.windows.len(), 4);
-        let ids: std::collections::HashSet<_> = [sf, local, an, lib].into_iter().collect();
-        assert_eq!(ids.len(), 4);
-        // Closing one window frees its kind so the next request allocates a new Id.
-        let _ = app.update(Message::WindowCloseRequested(an));
-        let reopened = open(&mut app, WindowKind::Analysis);
-        assert_ne!(reopened, an);
-        assert_eq!(app.windows.len(), 4);
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        app.ui.selected = Some(Square::D2);
+        app.ui.busy = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        let generation = app.ui.generation;
+        send(&mut app, Message::Panel(PanelTab::Position));
+        let notice = app.ui.notice.clone();
+        // Clicking the active destination keeps task, selection, panel tab and notice.
+        send(&mut app, Message::Navigate(Screen::Stockfish));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(app.ui.busy);
+        assert_eq!(app.ui.selected, Some(Square::D2));
+        assert_eq!(app.ui.panel_tab, PanelTab::Position);
+        assert_eq!(app.ui.notice, notice);
+        assert_eq!(app.ui.generation, generation);
     }
 
     #[test]
-    fn engine_and_report_results_are_scoped_to_window_and_generation() {
+    fn switching_away_cancels_analysis_tasks_and_keeps_report() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let an = open(&mut app, WindowKind::Analysis);
-        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, an, WindowMessage::Drag(Square::D2, Square::D4));
-        let sf_generation = play(&app, sf).ui.generation;
-        let an_generation = analysis(&app, an).ui.generation;
-        // Stale generations are ignored even when addressed to the right window.
-        send(
-            &mut app,
-            an,
-            WindowMessage::Engine(
-                an_generation.wrapping_sub(1),
-                Ok(Analysis {
-                    best_move: "g8f6".into(),
-                    score: "0.1".into(),
-                    depth: 4,
-                }),
-            ),
-        );
-        assert!(analysis(&app, an).ui.hint.is_none());
-        assert!(analysis(&app, an).ui.busy);
-        send(
-            &mut app,
-            an,
-            WindowMessage::Report(an_generation.wrapping_sub(1), Ok(sample_report())),
-        );
-        assert!(analysis(&app, an).report.is_none());
-        // Each result applies only to the window it is addressed to.
-        send(
-            &mut app,
-            sf,
-            WindowMessage::Engine(
-                sf_generation,
-                Ok(Analysis {
-                    best_move: "e7e5".into(),
-                    score: "0.25".into(),
-                    depth: 4,
-                }),
-            ),
-        );
-        assert_eq!(play(&app, sf).game.moves(), ["e4", "e5"]);
-        assert!(!play(&app, sf).ui.busy);
-        assert!(play(&app, sf).ui.hint.is_none());
-        assert!(analysis(&app, an).ui.busy);
-        assert!(analysis(&app, an).ui.hint.is_none());
-        assert_eq!(analysis(&app, an).game.moves(), ["d4"]);
-        send(
-            &mut app,
-            an,
-            WindowMessage::Engine(
-                an_generation,
-                Ok(Analysis {
-                    best_move: "d7d5".into(),
-                    score: "0.30".into(),
-                    depth: 6,
-                }),
-            ),
-        );
-        assert_eq!(
-            analysis(&app, an).ui.hint.as_ref().unwrap().best_move,
-            "d7d5"
-        );
-        assert!(!analysis(&app, an).ui.busy);
-        assert_eq!(
-            analysis(&app, an).game.moves(),
-            ["d4"],
-            "Analysis never auto-plays the engine move"
-        );
-        assert_eq!(play(&app, sf).game.moves(), ["e4", "e5"]);
-        send(
-            &mut app,
-            an,
-            WindowMessage::Report(an_generation, Ok(sample_report())),
-        );
-        assert!(analysis(&app, an).report.is_some());
-        assert!(play(&app, sf).ui.hint.is_none());
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.report = Some(sample_report());
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.ui.search_cancel = Some(Arc::clone(&cancel));
+        app.ui.busy = true;
+        app.ui.report_progress = Some(Arc::new(AtomicUsize::new(2)));
+        app.ui.hint = Some(hint("d2d4"));
+        let generation = app.ui.generation;
+        show(&mut app, Screen::Library);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.ui.busy);
+        assert!(app.ui.report_progress.is_none());
+        assert!(app.ui.hint.is_none());
+        assert_ne!(app.ui.generation, generation);
+        // A completed review belongs to the Analysis session and survives the switch.
+        assert!(app.analysis.report.is_some());
+        assert_eq!(app.analysis.game.moves(), ["e4"]);
+        // Late results from the cancelled task are ignored.
+        send(&mut app, Message::Report(generation, Ok(sample_report())));
+        send(&mut app, Message::Engine(generation, Ok(hint("d2d4"))));
+        assert!(!app.ui.busy);
+        assert!(app.ui.hint.is_none());
+        show(&mut app, Screen::Analysis);
+        assert!(app.analysis.report.is_some());
+        assert!(!app.ui.busy);
+        assert!(app.ui.notice.starts_with("Analysis board"));
+        assert_eq!(app.pill_text(), "Review ready");
     }
 
     #[test]
-    fn history_resume_targets_the_matching_play_window_and_reopens_it_when_closed() {
+    fn resuming_a_session_targets_the_matching_play_screen() {
         let mut app = App::default();
         let dir = temp_dir("resume");
         app.session_dir = Some(dir.clone());
-        let local = open(&mut app, WindowKind::Local);
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let an = open(&mut app, WindowKind::Analysis);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        let saved_local = play(&app, local).game.fen();
-        send(&mut app, local, WindowMessage::SaveSession);
-        send(&mut app, local, WindowMessage::Drag(Square::E7, Square::E5));
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5"]);
-        play_mut(&mut app, sf).game.play_uci("d2d4").unwrap();
-        analysis_mut(&mut app, an).game.play_uci("g1f3").unwrap();
-        let lib = open(&mut app, WindowKind::Library);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        let saved_local = app.local.game.fen();
+        send(&mut app, Message::SaveSession);
+        send(&mut app, Message::Drag(Square::E7, Square::E5));
+        assert_eq!(app.local.game.moves(), ["e4", "e5"]);
+        app.stockfish.game.play_uci("d2d4").unwrap();
+        app.analysis.game.play_uci("g1f3").unwrap();
+        show(&mut app, Screen::Library);
         assert_eq!(app.session_entries.len(), 1);
-        // Only the History tab shows and accepts resume requests.
-        send(
-            &mut app,
-            lib,
-            WindowMessage::LibraryTab(LibraryTab::Settings),
-        );
-        send(&mut app, lib, WindowMessage::RequestResume(0));
-        assert_eq!(library_mut(&mut app, lib).pending_resume, None);
-        send(
-            &mut app,
-            lib,
-            WindowMessage::LibraryTab(LibraryTab::History),
-        );
-        send(&mut app, lib, WindowMessage::RequestResume(0));
-        assert_eq!(library_mut(&mut app, lib).pending_resume, Some(0));
-        send(&mut app, lib, WindowMessage::ConfirmResume);
-        assert_eq!(library_mut(&mut app, lib).pending_resume, None);
-        assert_eq!(play(&app, local).game.fen(), saved_local);
-        assert!(!play(&app, local).clock.enabled());
-        assert_eq!(play(&app, sf).game.moves(), ["d4"]);
-        assert_eq!(analysis(&app, an).game.moves(), ["Nf3"]);
-        assert_eq!(
-            app.window_id(WindowKind::Local),
-            Some(local),
-            "the existing Local window is reused"
-        );
-        assert_eq!(app.windows.len(), 4);
-        // With the Local window closed, resuming reopens it with the saved session.
-        let _ = app.update(Message::WindowCloseRequested(local));
-        assert!(!app.windows.contains_key(&local));
-        send(&mut app, lib, WindowMessage::RequestResume(0));
-        send(&mut app, lib, WindowMessage::ConfirmResume);
-        let reopened = app
-            .window_id(WindowKind::Local)
-            .expect("resume must reopen the closed Local window");
-        assert_ne!(reopened, local);
-        assert_eq!(play(&app, reopened).game.fen(), saved_local);
-        assert_eq!(
-            play(&app, reopened).ui.notice,
-            "Session restored; clock is off"
-        );
-        assert_eq!(play(&app, sf).game.moves(), ["d4"]);
-        assert_eq!(analysis(&app, an).game.moves(), ["Nf3"]);
-        assert!(!app.exit_requested);
-        assert_eq!(app.windows.len(), 4);
+        // Only the History tab accepts resume requests.
+        send(&mut app, Message::LibraryTab(LibraryTab::Settings));
+        send(&mut app, Message::RequestResume(0));
+        assert_eq!(app.pending_resume, None);
+        send(&mut app, Message::LibraryTab(LibraryTab::History));
+        send(&mut app, Message::RequestResume(0));
+        assert_eq!(app.pending_resume, Some(0));
+        send(&mut app, Message::ConfirmResume);
+        assert_eq!(app.screen, Screen::Local);
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.local.game.fen(), saved_local);
+        assert!(!app.local.clock.enabled());
+        assert_eq!(app.stockfish.game.moves(), ["d4"]);
+        assert_eq!(app.analysis.game.moves(), ["Nf3"]);
+        assert_eq!(app.ui.notice, "Session restored; clock is off");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn depth_is_per_window_and_invalidates_only_its_review() {
-        let (mut app, sf) = stockfish_app();
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        analysis_mut(&mut app, an).game.play_uci("e2e4").unwrap();
-        analysis_mut(&mut app, an).report = Some(sample_report());
-        send(&mut app, an, WindowMessage::Depth(14));
-        assert_eq!(analysis(&app, an).depth, 14);
-        assert!(analysis(&app, an).report.is_none());
-        assert!(analysis(&app, an).ui.busy);
-        assert_eq!(play(&app, sf).depth, 10);
-        send(&mut app, sf, WindowMessage::Depth(6));
-        assert_eq!(play(&app, sf).depth, 6);
-        assert!(!play(&app, sf).ui.busy);
-        assert_eq!(play(&app, local).depth, 10);
-        assert_eq!(analysis(&app, an).depth, 14);
-        send(&mut app, sf, WindowMessage::Depth(0));
-        assert_eq!(play(&app, sf).depth, 6);
+    fn resuming_a_stockfish_session_restores_state_and_engine_turn() {
+        let mut app = App::default();
+        let dir = temp_dir("resume-sf");
+        // Older session: human (White) to move after 1. e4 e5.
+        let mut human_turn = Game::default();
+        human_turn.play_uci("e2e4").unwrap();
+        human_turn.play_uci("e7e5").unwrap();
+        session::save(
+            &dir,
+            &Session {
+                game: human_turn,
+                mode: SessionMode::Stockfish,
+                player: Side::White,
+                flipped: false,
+                depth: 8,
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // Newer session: engine (Black) to move after 1. e4.
+        let mut engine_turn = Game::default();
+        engine_turn.play_uci("e2e4").unwrap();
+        session::save(
+            &dir,
+            &Session {
+                game: engine_turn,
+                mode: SessionMode::Stockfish,
+                player: Side::White,
+                flipped: true,
+                depth: 8,
+            },
+        )
+        .unwrap();
+        app.session_dir = Some(dir.clone());
+        show(&mut app, Screen::Library);
+        assert_eq!(app.session_entries.len(), 2);
+        // Newest first: resuming index 0 restores an engine-to-move game and restarts the search.
+        send(&mut app, Message::RequestResume(0));
+        send(&mut app, Message::ConfirmResume);
+        assert_eq!(app.screen, Screen::Stockfish);
+        assert_eq!(app.stockfish.depth, 8);
+        assert_eq!(app.stockfish.player, Player::White);
+        assert!(app.stockfish.flipped);
+        assert_eq!(app.stockfish.game.moves(), ["e4"]);
+        assert!(app.ui.busy);
+        assert_eq!(app.ui.notice, "Stockfish is thinking…");
+        assert!(!app.stockfish.clock.enabled());
+        // Index 1 has the human to move: no search starts and the clock stays off.
+        show(&mut app, Screen::Library);
+        send(&mut app, Message::RequestResume(1));
+        send(&mut app, Message::ConfirmResume);
+        assert_eq!(app.screen, Screen::Stockfish);
+        assert_eq!(app.stockfish.game.moves(), ["e4", "e5"]);
+        assert_eq!(app.stockfish.depth, 8);
+        assert!(!app.stockfish.flipped);
+        assert!(!app.ui.busy);
+        assert_eq!(app.ui.notice, "Session restored; clock is off");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn depth_is_per_screen_and_invalidates_only_its_review() {
+        let mut app = App::default();
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.report = Some(sample_report());
+        send(&mut app, Message::Depth(14));
+        assert_eq!(app.analysis.depth, 14);
+        assert_eq!(app.ui.panel_tab, PanelTab::Moves);
+        assert!(app.analysis.report.is_none());
+        assert!(app.ui.busy);
+        assert_eq!(app.stockfish.depth, 10);
+        show(&mut app, Screen::Stockfish);
+        send(&mut app, Message::Depth(6));
+        assert_eq!(app.stockfish.depth, 6);
+        assert!(!app.ui.busy);
+        assert_eq!(app.local.depth, 10);
+        assert_eq!(app.analysis.depth, 14);
+        send(&mut app, Message::Depth(0));
+        assert_eq!(app.stockfish.depth, 6);
+        // Changing depth on the Local screen is ignored.
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Depth(12));
+        assert_eq!(app.local.depth, 10);
     }
 
     #[test]
     fn stale_review_results_and_mismatched_report_rows_are_rejected() {
         let mut app = App::default();
-        let an = open(&mut app, WindowKind::Analysis);
-        analysis_mut(&mut app, an).game.play_uci("e2e4").unwrap();
-        analysis_mut(&mut app, an).game.play_uci("e7e5").unwrap();
-        let generation = analysis(&app, an).ui.generation;
-        send(
-            &mut app,
-            an,
-            WindowMessage::Report(generation, Ok(sample_report())),
-        );
-        assert!(analysis(&app, an).report.is_some());
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("e2e4").unwrap();
+        app.analysis.game.play_uci("e7e5").unwrap();
+        let generation = app.ui.generation;
+        send(&mut app, Message::Report(generation, Ok(sample_report())));
+        assert!(app.analysis.report.is_some());
         // A line change cancels and invalidates the review that was running.
-        let stale = analysis(&app, an).ui.generation;
-        send(&mut app, an, WindowMessage::Drag(Square::D2, Square::D4));
-        assert!(analysis(&app, an).report.is_none());
-        send(
-            &mut app,
-            an,
-            WindowMessage::Report(stale, Ok(sample_report())),
-        );
-        assert!(analysis(&app, an).report.is_none());
+        let stale = app.ui.generation;
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        assert!(app.analysis.report.is_none());
+        send(&mut app, Message::Report(stale, Ok(sample_report())));
+        assert!(app.analysis.report.is_none());
         // A report row that does not fit the board is dropped instead of moving the board.
         let mut long = sample_report();
         for _ in 0..4 {
             long.moves.push(sample_review("1. e4", "d2d4"));
         }
-        analysis_mut(&mut app, an).report = Some(long);
-        let before = analysis(&app, an).game.fen();
-        send(&mut app, an, WindowMessage::ReportMove(4));
-        assert!(analysis(&app, an).report.is_none());
-        assert!(analysis(&app, an).review.is_none());
-        assert_eq!(analysis(&app, an).game.fen(), before);
-        assert!(analysis(&app, an).ui.hint.is_none());
-        assert!(analysis(&app, an).ui.notice.contains("no longer matches"));
+        app.analysis.report = Some(long);
+        let before = app.analysis.game.fen();
+        send(&mut app, Message::ReportMove(4));
+        assert!(app.analysis.report.is_none());
+        assert!(app.analysis.review.is_none());
+        assert_eq!(app.analysis.game.fen(), before);
+        assert!(app.ui.hint.is_none());
+        assert!(app.ui.notice.contains("no longer matches"));
     }
 
     #[test]
     fn position_hint_is_cleared_when_the_board_changes() {
         let mut app = App::default();
-        let an = open(&mut app, WindowKind::Analysis);
-        send(&mut app, an, WindowMessage::Drag(Square::E2, Square::E4));
-        let generation = analysis(&app, an).ui.generation;
-        send(
-            &mut app,
-            an,
-            WindowMessage::Engine(
-                generation,
-                Ok(Analysis {
-                    best_move: "e7e5".into(),
-                    score: "0.30".into(),
-                    depth: 8,
-                }),
-            ),
-        );
-        assert_eq!(
-            analysis(&app, an).ui.hint.as_ref().unwrap().best_move,
-            "e7e5"
-        );
+        show(&mut app, Screen::Analysis);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        let generation = app.ui.generation;
+        send(&mut app, Message::Engine(generation, Ok(hint("e7e5"))));
+        assert_eq!(app.ui.hint.as_ref().unwrap().best_move, "e7e5");
         // Analysis never auto-plays the engine's suggestion.
-        assert_eq!(analysis(&app, an).game.moves(), ["e4"]);
-        assert!(!analysis(&app, an).ui.busy);
-        send(&mut app, an, WindowMessage::Drag(Square::E7, Square::E5));
-        assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5"]);
-        assert!(analysis(&app, an).ui.hint.is_none());
+        assert_eq!(app.analysis.game.moves(), ["e4"]);
+        assert!(!app.ui.busy);
+        send(&mut app, Message::Drag(Square::E7, Square::E5));
+        assert_eq!(app.analysis.game.moves(), ["e4", "e5"]);
+        assert!(app.ui.hint.is_none());
     }
 
     #[test]
     fn opening_a_pgn_replaces_state_only_when_a_current_game_is_returned() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        let sf = open(&mut app, WindowKind::Stockfish);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        play_mut(&mut app, local).flipped = true;
-        play_mut(&mut app, local).ui.selected = Some(Square::D2);
-        let generation = play(&app, local).ui.generation;
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        app.local.flipped = true;
+        app.ui.selected = Some(Square::D2);
+        let generation = app.ui.generation;
         // Cancelling the dialog leaves the game, selection and flags untouched.
-        send(&mut app, local, WindowMessage::Opened(generation, Ok(None)));
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
-        assert_eq!(play(&app, local).ui.selected, Some(Square::D2));
-        assert!(play(&app, local).flipped);
-        assert!(!play(&app, local).ui.busy);
+        send(&mut app, Message::Opened(generation, Ok(None)));
+        assert_eq!(app.local.game.moves(), ["e4"]);
+        assert_eq!(app.ui.selected, Some(Square::D2));
+        assert!(app.local.flipped);
+        assert!(!app.ui.busy);
         // A result from an older generation (state changed while the dialog was open) is ignored.
         let loaded = Game::from_pgn(b"1. d4 d5 2. c4 *").unwrap();
         send(
             &mut app,
-            local,
-            WindowMessage::Opened(
+            Message::Opened(
                 generation.wrapping_sub(1),
                 Ok(Some(Box::new(loaded.clone()))),
             ),
         );
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
-        assert!(play(&app, local).ui.notice.contains("PGN not loaded"));
-        // A current result replaces the active window's game only.
+        assert_eq!(app.local.game.moves(), ["e4"]);
+        assert!(app.ui.notice.contains("PGN not loaded"));
+        // A current result replaces the active screen's game only.
         send(
             &mut app,
-            local,
-            WindowMessage::Opened(generation, Ok(Some(Box::new(loaded)))),
+            Message::Opened(generation, Ok(Some(Box::new(loaded)))),
         );
-        assert_eq!(play(&app, local).game.moves(), ["d4", "d5", "c4"]);
-        assert_eq!(play(&app, local).ui.selected, None);
-        assert_eq!(play(&app, local).ui.notice, "PGN loaded");
-        assert!(play(&app, sf).game.moves().is_empty());
-        let generation = play(&app, local).ui.generation;
-        send(
-            &mut app,
-            local,
-            WindowMessage::Opened(generation, Err("broken".into())),
-        );
-        assert!(play(&app, local).ui.notice.contains("broken"));
-        assert_eq!(play(&app, local).game.moves(), ["d4", "d5", "c4"]);
+        assert_eq!(app.local.game.moves(), ["d4", "d5", "c4"]);
+        assert_eq!(app.ui.selected, None);
+        assert_eq!(app.ui.notice, "PGN loaded");
+        assert!(app.stockfish.game.moves().is_empty());
+        assert!(app.analysis.game.moves().is_empty());
+        let generation = app.ui.generation;
+        send(&mut app, Message::Opened(generation, Err("broken".into())));
+        assert!(app.ui.notice.contains("broken"));
+        assert_eq!(app.local.game.moves(), ["d4", "d5", "c4"]);
         // Save results carry the generation too: stale ones are ignored, current ones shown.
         send(
             &mut app,
-            local,
-            WindowMessage::Saved(generation.wrapping_sub(1), Ok(true)),
+            Message::Saved(generation.wrapping_sub(1), Ok(true)),
         );
-        assert!(play(&app, local).ui.notice.contains("broken"));
-        send(&mut app, local, WindowMessage::Saved(generation, Ok(true)));
-        assert_eq!(play(&app, local).ui.notice, "PGN saved");
+        assert!(app.ui.notice.contains("broken"));
+        send(&mut app, Message::Saved(generation, Ok(true)));
+        assert_eq!(app.ui.notice, "PGN saved");
     }
 
     #[test]
     fn review_cursor_matches_the_board_and_move_list() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, local, WindowMessage::Drag(Square::E7, Square::E5));
-        send(&mut app, local, WindowMessage::Drag(Square::G1, Square::F3));
-        assert_eq!(play(&app, local).game.moves().len(), 3);
-        send(&mut app, local, WindowMessage::Review(1));
-        assert_eq!(play(&app, local).game.moves().len(), 1);
-        assert_eq!(play(&app, local).full_game().moves().len(), 3);
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        send(&mut app, Message::Drag(Square::E7, Square::E5));
+        send(&mut app, Message::Drag(Square::G1, Square::F3));
+        assert_eq!(app.local.game.moves().len(), 3);
+        send(&mut app, Message::Review(1));
+        assert_eq!(app.local.game.moves().len(), 1);
+        assert_eq!(app.local.full_game().moves().len(), 3);
+        assert_eq!(app.local.game.moves(), ["e4"]);
         assert_eq!(
-            play(&app, local).full_game().numbered_moves(),
+            app.local.full_game().numbered_moves(),
             ["1. e4", "1... e5", "2. Nf3"]
         );
-        assert!(play(&app, local)
-            .ui
-            .notice
-            .contains("Reviewing move 1 of 3"));
+        assert!(app.ui.notice.contains("Reviewing move 1 of 3"));
         // Board edits are ignored until the cursor returns to the latest move.
-        send(&mut app, local, WindowMessage::Drag(Square::D2, Square::D4));
-        assert_eq!(play(&app, local).game.moves(), ["e4"]);
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        assert_eq!(app.local.game.moves(), ["e4"]);
         // The ">" button moves one ply forward in the full line.
-        let next = (play(&app, local).game.moves().len() + 1)
-            .min(play(&app, local).full_game().moves().len());
-        send(&mut app, local, WindowMessage::Review(next));
-        assert_eq!(play(&app, local).game.moves().len(), 2);
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5"]);
-        assert!(play(&app, local).review.is_some());
-        let total = play(&app, local).full_game().moves().len();
-        send(&mut app, local, WindowMessage::Review(total));
-        assert_eq!(play(&app, local).game.moves().len(), 3);
-        assert!(play(&app, local).review.is_none());
-        assert_eq!(play(&app, local).game.moves(), ["e4", "e5", "Nf3"]);
+        let next = (app.local.game.moves().len() + 1).min(app.local.full_game().moves().len());
+        send(&mut app, Message::Review(next));
+        assert_eq!(app.local.game.moves().len(), 2);
+        assert_eq!(app.local.game.moves(), ["e4", "e5"]);
+        assert!(app.local.review.is_some());
+        let total = app.local.full_game().moves().len();
+        send(&mut app, Message::Review(total));
+        assert_eq!(app.local.game.moves().len(), 3);
+        assert!(app.local.review.is_none());
+        assert_eq!(app.local.game.moves(), ["e4", "e5", "Nf3"]);
     }
 
     #[test]
     fn draw_claim_is_refused_while_reviewing() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
+        show(&mut app, Screen::Local);
         for mv in [
             "g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8",
         ] {
-            send(&mut app, local, WindowMessage::MoveTextChanged(mv.into()));
-            send(&mut app, local, WindowMessage::SubmitMove);
+            send(&mut app, Message::MoveTextChanged(mv.into()));
+            send(&mut app, Message::SubmitMove);
         }
-        assert_eq!(play(&app, local).game.moves().len(), 8);
-        assert!(play(&app, local).game.can_claim_repetition());
-        send(&mut app, local, WindowMessage::Review(0));
-        send(&mut app, local, WindowMessage::ClaimRepetition);
-        assert!(!play(&app, local).game.is_game_over());
-        assert!(play(&app, local).game.moves().is_empty());
-        assert!(play(&app, local).ui.notice.contains("Cannot claim a draw"));
-        send(&mut app, local, WindowMessage::Review(8));
-        assert!(play(&app, local).review.is_none());
-        send(&mut app, local, WindowMessage::ClaimRepetition);
-        assert!(play(&app, local).game.is_game_over());
-        assert_eq!(play(&app, local).game.result(), "1/2-1/2");
-        assert_eq!(
-            play(&app, local).ui.notice,
-            "Draw claimed by threefold repetition"
-        );
+        assert_eq!(app.local.game.moves().len(), 8);
+        assert!(app.local.game.can_claim_repetition());
+        send(&mut app, Message::Review(0));
+        send(&mut app, Message::ClaimRepetition);
+        assert!(!app.local.game.is_game_over());
+        assert!(app.local.game.moves().is_empty());
+        assert!(app.ui.notice.contains("Cannot claim a draw"));
+        send(&mut app, Message::Review(8));
+        assert!(app.local.review.is_none());
+        send(&mut app, Message::ClaimRepetition);
+        assert!(app.local.game.is_game_over());
+        assert_eq!(app.local.game.result(), "1/2-1/2");
+        assert_eq!(app.ui.notice, "Draw claimed by threefold repetition");
     }
 
     #[test]
-    fn pending_resign_is_scoped_to_its_own_window() {
+    fn pending_resign_is_scoped_to_the_local_and_stockfish_screens() {
         let mut app = App::default();
-        let local = open(&mut app, WindowKind::Local);
-        let sf = open(&mut app, WindowKind::Stockfish);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, local, WindowMessage::RequestResign);
-        assert_eq!(
-            play(&app, local).ui.confirmation,
-            Some(Confirmation::Resign(Side::Black))
-        );
-        assert_eq!(play(&app, sf).ui.confirmation, None);
-        // Confirming in the other window does nothing; its own prompt is separate.
-        send(&mut app, sf, WindowMessage::ConfirmResult);
-        assert!(!play(&app, local).game.is_game_over());
-        send(&mut app, sf, WindowMessage::RequestResign);
-        assert_eq!(
-            play(&app, sf).ui.confirmation,
-            Some(Confirmation::Resign(Side::White))
-        );
-        assert_eq!(
-            play(&app, local).ui.confirmation,
-            Some(Confirmation::Resign(Side::Black))
-        );
-        send(&mut app, sf, WindowMessage::CancelResult);
-        assert_eq!(play(&app, sf).ui.confirmation, None);
-        assert_eq!(
-            play(&app, local).ui.confirmation,
-            Some(Confirmation::Resign(Side::Black))
-        );
-        send(&mut app, local, WindowMessage::ConfirmResult);
-        assert!(play(&app, local).game.is_game_over());
-        assert!(!play(&app, sf).game.is_game_over());
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        send(&mut app, Message::RequestResign);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::Resign(Side::Black)));
+        // Switching screens dismisses the prompt and leaves both games unfinished.
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(app.ui.confirmation, None);
+        assert!(!app.local.game.is_game_over());
+        assert!(!app.stockfish.game.is_game_over());
+        send(&mut app, Message::RequestResign);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::Resign(Side::White)));
+        send(&mut app, Message::ConfirmResult);
+        assert!(app.stockfish.game.is_game_over());
+        assert_eq!(app.stockfish.game.result(), "0-1");
+        assert!(!app.local.game.is_game_over());
+        show(&mut app, Screen::Local);
+        assert_eq!(app.ui.confirmation, None);
+        assert_eq!(app.ui.notice, "Black to move");
+        send(&mut app, Message::RequestResign);
+        assert_eq!(app.ui.confirmation, Some(Confirmation::Resign(Side::Black)));
+        send(&mut app, Message::ConfirmResult);
+        assert!(app.local.game.is_game_over());
+        assert_eq!(app.local.game.result(), "1-0");
     }
 
     #[test]
-    fn opening_an_archived_game_does_not_clobber_live_windows() {
+    fn opening_an_archived_game_opens_in_analysis_without_clobbering_play() {
         let mut app = App::default();
         let dir = temp_dir("archived");
         app.archive_dir = Some(dir.clone());
-        let local = open(&mut app, WindowKind::Local);
-        let sf = open(&mut app, WindowKind::Stockfish);
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, local, WindowMessage::RequestResign);
-        send(&mut app, local, WindowMessage::ConfirmResult);
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        send(&mut app, Message::RequestResign);
+        send(&mut app, Message::ConfirmResult);
         assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
-        // A live Stockfish game with its own ongoing search exists alongside.
-        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
-        let live_fen = play(&app, sf).game.fen();
-        assert!(play(&app, sf).ui.busy);
-        let lib = open(&mut app, WindowKind::Library);
+        // A live Stockfish game is in progress before History is opened.
+        show(&mut app, Screen::Stockfish);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        let live_fen = app.stockfish.game.fen();
+        assert!(app.ui.busy);
+        show(&mut app, Screen::Library);
         assert_eq!(app.archive_entries.len(), 1);
-        send(&mut app, lib, WindowMessage::OpenArchived(0));
-        let an = app
-            .window_id(WindowKind::Analysis)
-            .expect("analysis window opened");
-        assert_eq!(analysis(&app, an).game.result(), "1-0");
-        assert_eq!(play(&app, sf).game.fen(), live_fen);
-        assert!(
-            play(&app, sf).ui.busy,
-            "opening an archived game must not cancel the live search"
-        );
-        assert!(play(&app, local).game.is_game_over());
-        assert_eq!(app.windows[&lib].kind(), WindowKind::Library);
+        send(&mut app, Message::OpenArchived(0));
+        assert_eq!(app.screen, Screen::Analysis);
+        assert_eq!(app.analysis.game.result(), "1-0");
+        assert_eq!(app.ui.notice, "Archived game loaded for analysis");
+        assert_eq!(app.stockfish.game.fen(), live_fen);
+        assert_eq!(app.local.game.result(), "1-0");
+        assert!(app.local.game.is_game_over());
+        assert!(!app.ui.busy);
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(app.stockfish.game.fen(), live_fen);
+        assert!(app.ui.busy, "returning to Stockfish resumes its reply");
         assert_eq!(archive::load(&dir).unwrap().0.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn library_tabs_and_settings_are_separate_from_board_windows() {
+    fn library_tabs_and_settings_are_separate_from_board_screens() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let lib = open(&mut app, WindowKind::Library);
-        play_mut(&mut app, sf).game.play_uci("e2e4").unwrap();
-        let before = play(&app, sf).game.fen();
-        assert_eq!(library_mut(&mut app, lib).tab, LibraryTab::History);
-        send(
-            &mut app,
-            lib,
-            WindowMessage::LibraryTab(LibraryTab::Settings),
-        );
-        assert_eq!(library_mut(&mut app, lib).tab, LibraryTab::Settings);
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        let before = app.stockfish.game.fen();
+        show(&mut app, Screen::Library);
+        assert_eq!(app.library_tab, LibraryTab::History);
+        send(&mut app, Message::LibraryTab(LibraryTab::Settings));
+        assert_eq!(app.library_tab, LibraryTab::Settings);
         for size in [
             Size::new(560.0, 480.0),
             Size::new(1000.0, 760.0),
             Size::new(1920.0, 1080.0),
         ] {
-            let _ = app.layout(lib, size);
+            let _ = app.layout(size);
         }
-        assert_eq!(play(&app, sf).game.fen(), before);
-        // Board windows ignore Library messages and vice versa.
-        send(&mut app, sf, WindowMessage::RequestResume(0));
-        send(&mut app, lib, WindowMessage::Drag(Square::D2, Square::D4));
-        assert_eq!(library_mut(&mut app, lib).pending_resume, None);
-        assert_eq!(play(&app, sf).game.fen(), before);
-        send(
-            &mut app,
-            lib,
-            WindowMessage::LibraryTab(LibraryTab::History),
-        );
-        assert_eq!(library_mut(&mut app, lib).tab, LibraryTab::History);
-        let _ = app.layout(lib, Size::new(1000.0, 760.0));
+        assert_eq!(app.stockfish.game.fen(), before);
+        // Board messages and resume requests are ignored outside their screens.
+        send(&mut app, Message::RequestResume(0));
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.screen, Screen::Library);
+        assert_eq!(app.stockfish.game.fen(), before);
+        assert!(app.analysis.game.moves().is_empty());
+        send(&mut app, Message::LibraryTab(LibraryTab::History));
+        assert_eq!(app.library_tab, LibraryTab::History);
+        let _ = app.layout(Size::new(1000.0, 760.0));
     }
 
     #[test]
-    fn preferences_and_boards_are_shared_by_all_windows() {
+    fn preferences_apply_to_every_screen() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        let lib = open(&mut app, WindowKind::Library);
         app.preferences.board = BoardTheme::Slate;
         app.preferences.pieces = PieceSet::Meridian;
         app.preferences.coordinates = true;
-        for id in [sf, local, an] {
-            let b = board(&app, id);
+        for screen in [Screen::Stockfish, Screen::Local, Screen::Analysis] {
+            show(&mut app, screen);
+            let b = board(&app);
             assert_eq!(b.board_theme, BoardTheme::Slate);
             assert_eq!(b.pieces, PieceSet::Meridian);
             assert!(b.coordinates);
             for size in [Size::new(520.0, 500.0), Size::new(1200.0, 800.0)] {
-                let _ = app.layout(id, size);
+                let _ = app.layout(size);
             }
         }
-        let _ = app.layout(lib, Size::new(1000.0, 760.0));
+        show(&mut app, Screen::Library);
+        let _ = app.layout(Size::new(1000.0, 760.0));
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(board(&app).board_theme, BoardTheme::Slate);
     }
 
     #[test]
-    fn titles_identify_each_window_and_unknown_ids_fall_back() {
+    fn titles_identify_each_screen() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        let lib = open(&mut app, WindowKind::Library);
-        assert_eq!(app.title(sf), "Ferrum Chess — Play vs Stockfish");
-        assert_eq!(app.title(local), "Ferrum Chess — Local game");
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis");
-        assert_eq!(app.title(lib), "Ferrum Chess — Library");
-        let unknown = window::Id::unique();
-        assert_eq!(app.title(unknown), "Ferrum Chess");
-        let _ = app.layout(unknown, Size::new(800.0, 600.0));
+        assert_eq!(app.screen, Screen::Stockfish);
+        assert_eq!(app.title(), "Ferrum Chess — Play vs Stockfish");
+        show(&mut app, Screen::Local);
+        assert_eq!(app.title(), "Ferrum Chess — Local game");
+        show(&mut app, Screen::Analysis);
+        assert_eq!(app.title(), "Ferrum Chess — Analysis");
+        show(&mut app, Screen::Library);
+        assert_eq!(app.title(), "Ferrum Chess — Library");
+        for screen in Screen::ALL {
+            assert!(!screen.symbol().is_empty());
+            assert!(!screen.title().is_empty());
+        }
     }
 
     #[test]
-    fn titles_show_live_state_of_each_window() {
+    fn titles_show_live_state_of_each_screen() {
         let mut app = App::default();
-        let sf = open(&mut app, WindowKind::Stockfish);
-        let local = open(&mut app, WindowKind::Local);
-        let an = open(&mut app, WindowKind::Analysis);
-        let lib = open(&mut app, WindowKind::Library);
-        // Stockfish window: thinking, then idle after the engine replied.
-        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
-        assert_eq!(
-            app.title(sf),
-            "Ferrum Chess — Play vs Stockfish · Thinking…"
-        );
-        let generation = play(&app, sf).ui.generation;
-        send(
-            &mut app,
-            sf,
-            WindowMessage::Engine(
-                generation,
-                Ok(Analysis {
-                    best_move: "e7e5".into(),
-                    score: "0.10".into(),
-                    depth: 4,
-                }),
-            ),
-        );
-        assert_eq!(app.title(sf), "Ferrum Chess — Play vs Stockfish");
-        // Local window: review cursor, clock and game over.
-        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
-        send(&mut app, local, WindowMessage::Drag(Square::E7, Square::E5));
-        send(&mut app, local, WindowMessage::Drag(Square::G1, Square::F3));
-        send(&mut app, local, WindowMessage::Review(1));
-        assert_eq!(
-            app.title(local),
-            "Ferrum Chess — Local game · Reviewing 1/3"
-        );
-        send(&mut app, local, WindowMessage::Review(3));
-        assert_eq!(app.title(local), "Ferrum Chess — Local game");
-        send(
-            &mut app,
-            local,
-            WindowMessage::ClockPreset(ClockPreset::ThreePlusTwo),
-        );
-        send(&mut app, local, WindowMessage::ClockToggle);
-        assert_eq!(
-            app.title(local),
-            "Ferrum Chess — Local game · Clock running"
-        );
-        send(&mut app, local, WindowMessage::ClockToggle);
-        assert_eq!(app.title(local), "Ferrum Chess — Local game");
-        send(&mut app, local, WindowMessage::RequestResign);
-        send(&mut app, local, WindowMessage::ConfirmResult);
-        assert_eq!(
-            app.title(local),
-            "Ferrum Chess — Local game · Game over · 1-0"
-        );
-        // Analysis window: analyzing, incoming game prompt, review progress and review cursor.
-        send(&mut app, an, WindowMessage::Drag(Square::E2, Square::E4));
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Analyzing…");
-        let generation = analysis(&app, an).ui.generation;
-        send(
-            &mut app,
-            an,
-            WindowMessage::Engine(
-                generation,
-                Ok(Analysis {
-                    best_move: "e7e5".into(),
-                    score: "0.10".into(),
-                    depth: 4,
-                }),
-            ),
-        );
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis");
-        send(&mut app, sf, WindowMessage::CopyToAnalysis);
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Incoming game");
-        send(&mut app, an, WindowMessage::CancelResult);
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis");
-        analysis_mut(&mut app, an).ui.report_progress = Some(Arc::new(AtomicUsize::new(2)));
-        assert_eq!(
-            app.title(an),
-            "Ferrum Chess — Analysis · Reviewing game… 2/2"
-        );
-        analysis_mut(&mut app, an).ui.report_progress = None;
-        send(&mut app, an, WindowMessage::Review(0));
-        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Reviewing 0/1");
-        send(&mut app, an, WindowMessage::Review(1));
-        // Library window: idle until a resume prompt is pending.
-        assert_eq!(app.title(lib), "Ferrum Chess — Library");
-        library_mut(&mut app, lib).pending_resume = Some(0);
-        assert_eq!(app.title(lib), "Ferrum Chess — Library · Confirm resume");
-        library_mut(&mut app, lib).pending_resume = None;
-        assert_eq!(app.title(lib), "Ferrum Chess — Library");
+        // Stockfish: thinking, then idle after the engine replied.
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.title(), "Ferrum Chess — Play vs Stockfish · Thinking…");
+        let generation = app.ui.generation;
+        send(&mut app, Message::Engine(generation, Ok(hint("e7e5"))));
+        assert_eq!(app.title(), "Ferrum Chess — Play vs Stockfish");
+        // Local: review cursor, clock and game over.
+        show(&mut app, Screen::Local);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        send(&mut app, Message::Drag(Square::E7, Square::E5));
+        send(&mut app, Message::Drag(Square::G1, Square::F3));
+        send(&mut app, Message::Review(1));
+        assert_eq!(app.title(), "Ferrum Chess — Local game · Reviewing 1/3");
+        send(&mut app, Message::Review(3));
+        assert_eq!(app.title(), "Ferrum Chess — Local game");
+        send(&mut app, Message::ClockPreset(ClockPreset::ThreePlusTwo));
+        send(&mut app, Message::ClockToggle);
+        assert_eq!(app.title(), "Ferrum Chess — Local game · Clock running");
+        send(&mut app, Message::ClockToggle);
+        assert_eq!(app.title(), "Ferrum Chess — Local game");
+        send(&mut app, Message::RequestResign);
+        send(&mut app, Message::ConfirmResult);
+        assert_eq!(app.title(), "Ferrum Chess — Local game · Game over · 1-0");
+        // Analysis: analyzing, incoming game prompt, review progress and cursor.
+        show(&mut app, Screen::Analysis);
+        send(&mut app, Message::Drag(Square::E2, Square::E4));
+        assert_eq!(app.title(), "Ferrum Chess — Analysis · Analyzing…");
+        let generation = app.ui.generation;
+        send(&mut app, Message::Engine(generation, Ok(hint("e7e5"))));
+        assert_eq!(app.title(), "Ferrum Chess — Analysis");
+        show(&mut app, Screen::Stockfish);
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.screen, Screen::Analysis);
+        assert_eq!(app.title(), "Ferrum Chess — Analysis · Incoming game");
+        send(&mut app, Message::CancelResult);
+        assert_eq!(app.title(), "Ferrum Chess — Analysis");
+        app.ui.report_progress = Some(Arc::new(AtomicUsize::new(2)));
+        assert_eq!(app.title(), "Ferrum Chess — Analysis · Reviewing game… 2/2");
+        app.ui.report_progress = None;
+        send(&mut app, Message::Review(0));
+        assert_eq!(app.title(), "Ferrum Chess — Analysis · Reviewing 0/1");
+        // Library: idle until a resume prompt is pending.
+        show(&mut app, Screen::Library);
+        assert_eq!(app.title(), "Ferrum Chess — Library");
+        app.pending_resume = Some(0);
+        assert_eq!(app.title(), "Ferrum Chess — Library · Confirm resume");
+        app.pending_resume = None;
+        assert_eq!(app.title(), "Ferrum Chess — Library");
     }
 
     #[test]
-    fn boot_opens_only_the_stockfish_window_and_default_owns_no_windows() {
-        let (app, _open_task) = App::boot();
-        assert_eq!(app.windows.len(), 1);
-        let sf = app.window_id(WindowKind::Stockfish).expect("main window");
-        assert_eq!(play(&app, sf).kind, WindowKind::Stockfish);
-        assert!(app.window_id(WindowKind::Local).is_none());
-        assert!(app.window_id(WindowKind::Analysis).is_none());
-        assert!(app.window_id(WindowKind::Library).is_none());
-        assert!(!app.exit_requested);
+    fn default_state_starts_on_play_vs_stockfish_and_renders() {
+        let app = App::default();
+        assert_eq!(app.screen, Screen::Stockfish);
+        assert_eq!(app.title(), "Ferrum Chess — Play vs Stockfish");
+        assert!(app.local.game.moves().is_empty());
+        assert!(app.analysis.game.moves().is_empty());
+        assert!(app.analysis.report.is_none());
+        assert_eq!(app.pill_text(), "Ready");
         let _ = app.subscription();
-        let _ = app.layout(sf, Size::new(1200.0, 800.0));
-        // Default owns no windows; tests and boot add them explicitly.
-        let empty = App::default();
-        assert!(empty.windows.is_empty());
-        let _ = empty.subscription();
-        // Fresh window ids are unique per request without creating OS windows.
-        assert_ne!(window::Id::unique(), window::Id::unique());
+        let _ = app.layout(Size::new(1200.0, 800.0));
+        let _ = app.layout(Size::new(520.0, 500.0));
+        // Every screen exposes its own accent and symbol for the navigation bar.
+        let accents: std::collections::HashSet<(u8, u8, u8)> = Screen::ALL
+            .iter()
+            .map(|s| {
+                let c = s.accent();
+                (
+                    (c.r * 255.0) as u8,
+                    (c.g * 255.0) as u8,
+                    (c.b * 255.0) as u8,
+                )
+            })
+            .collect();
+        assert_eq!(accents.len(), 4);
     }
 }

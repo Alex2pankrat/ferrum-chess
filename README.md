@@ -1,38 +1,46 @@
 # Ferrum Chess
 
-<img src="assets/ferrum-icon.png" alt="Ferrum Chess icon" width="96">
+<img src="docs/screenshots/play-stockfish.png" alt="Ferrum Chess — Play vs Stockfish window in the middle of a game" width="840">
 
-Ferrum Chess is an experimental native chess application in Rust. Chess features work offline: it uses `iced` for the interface, MIT-licensed `cozy-chess` for standard chess rules and SAN, and communicates with a separate local Stockfish process over UCI. The only network feature is a user-initiated update check; there are no automatic requests or application servers.
+**Offline native chess studio in Rust.** Play against Stockfish, play two people at one board, analyse positions and review whole games with the engine, and keep a local history of finished games and saved sessions — in separate native windows. A Windows desktop app built with [iced](https://github.com/iced-rs/iced) and [cozy-chess](https://github.com/niklasf/cozy-chess).
 
-## Implemented
+<p>
+  <img src="docs/screenshots/local-game.png" alt="Local game window during a Ruy Lopez" width="410">
+  <img src="docs/screenshots/analysis-review.png" alt="Analysis window with an engine game review and best-move arrow" width="410">
+</p>
+<p>
+  <img src="docs/screenshots/library-history.png" alt="Library window: saved sessions and completed games" width="410">
+  <img src="docs/screenshots/library-settings.png" alt="Library window: appearance and update settings" width="410">
+</p>
 
-- Separate native windows for **Play vs Stockfish**, **Local game**, **Analysis** and **Library** (History + Settings). Each window has a launcher bar that opens or focuses the others instead of duplicating them; Play vs Stockfish and Local game keep independent games, so opening or switching to one never discards the other. The board grows with the available space; on small windows the whole window scrolls, while move lists and long histories scroll independently. Game, position and review controls are grouped in tabs instead of one long sidebar.
-- Play against Stockfish with selectable search depth, play two people at one board without automatic engine moves, or explore a line in the separate Analysis window without changing any Play game. **Copy game to Analysis** sends the current Play line to that window and asks there before replacing existing analysis work; engine hints and game review stay in Analysis. Engine calculations run on a worker thread; each window cancels its own search when its position changes or the window is closed.
-- Finished games in play/local mode are automatically saved locally and listed newest first with result, mode and UTC time; select one to open it in the Analysis window. On Windows the records are in `%APPDATA%/FerrumChess/games`; on Unix they are in `$XDG_DATA_HOME/FerrumChess/games` or `~/.local/share/FerrumChess/games`. Each completion creates a separate immutable snapshot; undoing a result and finishing again creates another snapshot. Save/read errors and invalid records are reported. Existing v0.5.0 games cannot be recovered automatically. Engine analysis results are not saved across app restarts.
-- Save unfinished games explicitly with **Save progress**. The History tab of the Library window lists saved sessions and asks for confirmation before replacing the game in the matching Play window (Stockfish or Local); the other windows are left untouched. Moves, starting position, game type, player side, orientation and engine depth are restored; clocks are turned off on restoration and their remaining times are not saved. Sessions are separate local files under `%APPDATA%/FerrumChess/sessions` on Windows, or alongside the `games` directory on Unix. They are snapshots, not automatic crash recovery; saving a new snapshot does not overwrite earlier ones.
-- Optional local two-player clocks have 3+2, 5+3, 10+0 and 15+10 controls (minutes + Fischer increment in seconds). Start or pause manually. Moves are blocked while an enabled clock is paused. A flag ends the game, except that a bare opposing king cannot win on time. Reviewing an earlier move pauses the clock; changing the preset, undo, new game, restart or loading a position resets it. The clock belongs to the Local game window: activity in other windows does not pause it, and closing that window discards it. Clock state is not stored in PGN.
-- **Check for updates** explicitly queries the official GitHub latest-release API over HTTPS and compares stable semantic versions. Only after a newer release is found does the interface offer to open its official page in the browser. No downloads or installations are automatic, and no check runs in the background or at startup. The request exposes your IP address and application-version User-Agent to GitHub; offline errors are shown without blocking chess.
-- Click a piece and its destination, drag from one square to another, or enter a UCI coordinate move such as `e2e4`. The board scales with the window and can be flipped independently of your side. Livius and Meridian SVG pieces, optional coordinates, legal destinations, checks, the last move and an engine hint arrow are displayed. Choose a promotion piece when a pawn reaches its last rank. A dragged piece follows the pointer.
-- Appearance settings include three board themes, two piece sets and coordinates. The preview of the starting position and every change apply immediately in all open windows; settings are stored locally and shared by all windows.
-- Step through and select earlier moves without changing the recorded game; return to the latest move to continue play. Analyze the entire main line locally with Stockfish, see progress, cancel, and select a reviewed move to inspect the engine's suggested alternative. Labels and centipawn losses are approximate, calculated from successive fixed-depth evaluations; they are not overall accuracy scores. Mate scores and terminal positions are not compared as centipawns; moves without comparable evaluations are shown as unrated.
-- New game, choose a side before the first move (in a started Stockfish game the side is fixed until **New**; selecting the current side again never resets), restart, and undo. Undo normally takes back both a human move and the engine response against Stockfish, or one ply in local/analysis mode. Undo first reopens an explicitly ended game without removing a move.
-- Resign with confirmation; local players can confirm a draw by agreement. Claim a draw when the current position has occurred three times; five occurrences end the game automatically. Common dead-material cases are detected. Completed games reject further moves, and PGN results are retained on reimport.
-- Paste a standard FEN to start a fresh game from that position, or copy the displayed position FEN to the clipboard. Loading a FEN replaces the current game and its history.
-- Load/save UTF-8 PGN using a file dialog. The reader preserves `Event`, `Site`, `White`, `Black`, and `Result`, reads SAN and a standard FEN starting position, and rejects illegal moves. It skips comments, NAGs, and nested variations; it does not preserve them. Unsupported tags are discarded. One main-line game per file is supported.
-- The direct UCI adapter sends the recorded initial FEN and moves for each search, uses `uci`/`isready`, checks the engine's move against the board, limits each search to 15 seconds and reports timeouts, invalid output, or startup errors in the UI. Changing position or settings cancels the old search; the worker kills and reaps the child process.
+![Opening the Local game and Analysis windows from the launcher bar](docs/screenshots/windows-demo.gif)
+
+## Highlights
+
+- **Four real windows, one launcher bar.** *Play vs Stockfish*, *Local game*, *Analysis* and *Library* are independent native windows. Every window opens or focuses the others without duplicating them, and each game window owns its game — opening Analysis or Local never interrupts a Stockfish game. Window titles show the live state (`Thinking…`, `Reviewing 4/14`, `Game over · 1-0`, `Clock running`, …).
+- **Play vs Stockfish.** Choose a side (before the first move) and search depth, play with click, drag or UCI text input, resign or claim a draw; promotions, checks, legal moves, the last move and engine hints are drawn on the board. Searches run in a local UCI process with a time limit and are cancelled when the position changes or the window closes.
+- **Local two-player game.** Its own window, game and optional clocks (3+2, 5+3, 10+0, 15+10), agree a draw or resign with confirmation, threefold and dead-material detection, and automatic archiving when a game finishes.
+- **Analysis and game review.** **Copy game to Analysis** sends a Play line to the Analysis window and asks there before replacing existing work. Analyse a position or the whole main line, follow progress and cancel, then click a reviewed move to see the engine's suggested alternative on the board. Engine hints stay in Analysis; nothing there changes a played game.
+- **History and saved sessions.** Finished games are archived automatically and listed with result, mode and UTC time; opening one loads it into Analysis. **Save progress** stores unfinished games explicitly, and History resumes them into the matching Play window (opening it if it had been closed).
+- **Board and appearance.** Three board themes, two SVG piece sets (Livius, Meridian) and optional coordinates, with a live preview; changes apply immediately in every open window.
+- **Quiet and offline.** Only one network request exists: an explicit **Check for updates** against GitHub Releases; nothing runs automatically. The only external program is a local Stockfish binary you provide.
+
+## Download
+
+Windows packages are published on the [Releases page](https://github.com/Alex2pankrat/ferrum-chess/releases): an MSI installer and a portable package. The MSI is unsigned and may trigger SmartScreen. Stockfish is a separate executable: put `stockfish.exe` next to the app or on `PATH`, or set `FERRUM_STOCKFISH` (see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
 ## Build and run
 
-Install a current stable Rust toolchain with rustfmt and clippy, then:
+Install a current stable Rust toolchain with `rustfmt` and `clippy`, then:
 
 ```sh
 cargo build --release
 cargo run --release
 ```
 
-For Linux local builds, iced/rfd may require native windowing libraries, for example `libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev libssl-dev pkg-config` on Debian/Ubuntu. Install Stockfish separately for local builds: the application looks for `stockfish.exe` (or `stockfish` on Unix) beside its own executable, then on `PATH`. Alternatively set `FERRUM_STOCKFISH` to the executable path. For example, place `stockfish.exe` next to `target/release/ferrum-chess.exe`.
+`Cargo.lock` is committed, so a clean checkout resolves the same dependency versions. iced and rfd may need extra native libraries on Linux (listed in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)); the release pipeline targets Windows x86-64.
 
-Before a PR run:
+## Tests
 
 ```sh
 cargo fmt --all -- --check
@@ -40,27 +48,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-Set `FERRUM_STOCKFISH` when running tests to enable the real-engine integration tests. The `--self-test` command exercises a legal Stockfish reply and PGN round-trip without opening a window; it exits nonzero on failure. Unit tests also compile and run a tiny fake UCI executable to test protocol handling and cancellation.
+Tests run without Stockfish; set `FERRUM_STOCKFISH` to enable the real-engine integration tests. `ferrum-chess --self-test` checks a legal Stockfish reply and PGN round-trip without opening a window. Unit tests also drive a tiny fake UCI process for protocol and cancellation checks, and exercise the multi-window state machine without opening OS windows. Details are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## Windows CI and releases
+## Documentation
 
-`.github/workflows/release.yml` is a **hand-maintained** workflow using `cargo-dist` for the Windows application build and WiX 4 for the MSI, with extra steps to include Stockfish. It is not a workflow generated by `dist init`: cargo-dist could not be installed in the restricted development environment. Regeneration and reconciliation with cargo-dist's generated workflow remain outstanding. `dist-workspace.toml` sets `allow-dirty = ["ci"]` for the hand-maintained workflow.
-
-On pull requests and `v*` tag pushes the Windows job is intended to run formatting, Clippy, tests (including real Stockfish), a license audit, cargo-dist and MSI builds, and installation/engine/uninstallation smoke checks. PR packages are uploaded as two workflow artifacts: `ferrum-chess-msi` contains only the MSI, while `ferrum-chess-windows-other` contains the portable package, source archives and other files. Actions downloads are ZIP containers even for a single MSI; extract the MSI before running it. A tag push publishes a release **only after** these steps pass. The tag must exactly match the `X.Y.Z` version in `Cargo.toml`, e.g. `v0.1.0`. GitHub Releases provide the MSI as a direct download, plus standalone app and Stockfish EXEs, a portable ZIP containing both and license notices, the resolved `Cargo.lock`, Stockfish source/distribution archives, and `SHA256SUMS.txt`. Keep the source archives available with the distributed engine. Portable users must put both executables in the same directory (or use PATH). The MSI is unsigned and may trigger SmartScreen. Interactive installation offers an optional desktop shortcut, then displays a welcome/license screen, progress, and a completion screen; the application can then be opened from the Start menu. Machine-wide installation requires administrator approval. A silent install uses no desktop shortcut by default; pass `DESKTOPSHORTCUT=1` to `msiexec` to request one. A newer MSI upgrades the preceding version. Uninstall an earlier prototype of the same version from Windows Settings before testing a newly built MSI of that version.
-
-No `Cargo.lock` is checked in yet: create and commit one on a machine with registry access before relying on reproducible releases. A lockfile produced by the workflow is attached to its artifacts, but does not make earlier builds reproducible.
-
-## Ограничения и непроверенное
-
-- The user reported that the v0.6.0 interface and maximized-window scaling looked good. CI also checks the installer, license audit, Clippy, tests, silent install and uninstall, and engine/process smoke tests. The new appearance preview and session controls have not yet been manually tested.
-- CI checks that the installer contains the expected dialogs and tests a silent install; it cannot prove that the interactive wizard is visible and usable on a user's Windows desktop. Manual testing of installation, Start menu launch, gameplay and removal remains necessary for each installer release.
-- Only standard chess is supported. Checkmate, stalemate, current-position threefold claims, automatic fivefold repetition, and conservative dead-material cases (bare kings, one minor, or bishops all on one square color) are handled. Other dead positions are not exhaustively detected. A threefold claim based on an intended next move is not supported. Because `cozy-chess` caps its halfmove clock at 100, the 50-move threshold is currently treated as an automatic draw; the FIDE distinction between a claimable 50-move draw and an automatic 75-move draw is not implemented. FEN has no prior history, so repetitions before a FEN import cannot be detected.
-- The PGN reader deliberately implements a subset, not the full PGN specification: UTF-8, one game, ordinary one-line tag pairs and canonical SAN. Other tags, comments, annotations and variations are not round-tripped. An imported declared result ends the game; undo reopens it without removing a move, and restart clears it. Result conflicts with the terminal board are rejected.
-- Clocks are for local two-player games only, not engine games, and are not saved in PGN. Timeout adjudication recognises a bare opposing king, but other rare positions where no mate is possible are not exhaustively detected; it is not a tournament arbiter. There are no online games. CI checks state transitions and installation but does not verify actual visual accessibility or every interaction; the new appearance preview and saved-session interactions need manual Windows testing.
-- The UCI worker has deadlines and cancellation, but arbitrary external processes and OS I/O can still fail; only a trusted Stockfish binary should be used.
+- [docs/FEATURES.md](docs/FEATURES.md) — full feature reference, window behaviour, storage, limitations and untested areas.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — prerequisites, tests, CI and release pipeline, project layout, third-party notices.
+- [docs/screenshots/](docs/screenshots/) — the screenshots and the short window demo shown above.
 
 ## Licenses
 
-Ferrum Chess's own code is licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The direct chess dependency `cozy-chess` and its types crate are MIT; `iced` is MIT and `rfd` is MIT. `deny.toml` configures CI to reject GPL and unknown licenses in the resolved Windows dependency graph, permitting common MIT/Apache-compatible permissive licenses (including BSD, ISC and Unicode licenses). The earlier prototype passed this audit in Windows CI; dependency changes must be audited again before release. The manual update checker uses `ureq` (MIT/Apache-2.0), `semver` (MIT/Apache-2.0), `serde_json` (MIT/Apache-2.0), and `open` (MIT).
-
-Stockfish is a **separate executable** under GPL-3.0-or-later, not an MIT/Apache library. Distribution must include its GPL notice and corresponding source; the proposed workflow includes the official Stockfish distribution and source archive. See [Stockfish 17.1 source](https://github.com/official-stockfish/Stockfish/tree/sf_17.1). The Livius and Meridian SVG piece sets by Martin Sedlák is distributed under the [upstream public-domain dedication](assets/pieces/livius/LICENSE); source: [chess_svg_piece_sets](https://github.com/kmar/chess_svg_piece_sets/tree/af40ea51e87eddee1ae7ee35ae312893a1271233). The bundled Noto Sans Symbols 2 font is distributed under the [SIL Open Font License 1.1](assets/OFL.txt). Consult counsel on distribution obligations if needed.
+Ferrum Chess's own code is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Stockfish is a separate GPL-3.0-or-later executable, and dependencies, piece sets and fonts carry their own notices — see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#licenses-and-third-party-notices).

@@ -595,7 +595,7 @@ impl AnalysisWindow {
         if self.has_content() || self.replace_pending() {
             self.pending_replace = Some(PendingCopy { game, flipped });
             self.ui.confirmation = Some(Confirmation::ReplaceAnalysis);
-            self.ui.notice = "Replace the Analysis board with the incoming game?".into();
+            self.ui.notice = "Incoming game from Play — waiting for your decision".into();
         } else {
             self.apply_copy(game, flipped);
         }
@@ -666,6 +666,52 @@ impl WindowState {
             Self::Stockfish(w) | Self::Local(w) => w.ui.cancel_tasks(),
             Self::Analysis(w) => w.ui.cancel_tasks(),
             Self::Library(_) => {}
+        }
+    }
+    /// Short live status appended to the window title, or `None` while idle.
+    fn status_title(&self) -> Option<String> {
+        match self {
+            Self::Stockfish(w) | Self::Local(w) => {
+                if w.ui.busy {
+                    Some("Thinking…".into())
+                } else if let Some(full) = &w.review {
+                    Some(format!(
+                        "Reviewing {}/{}",
+                        w.game.moves().len(),
+                        full.moves().len()
+                    ))
+                } else if w.game.is_game_over() {
+                    Some(format!("Game over · {}", w.game.result()))
+                } else if w.clock.running_side().is_some() {
+                    Some("Clock running".into())
+                } else {
+                    None
+                }
+            }
+            Self::Analysis(w) => {
+                if w.replace_pending() {
+                    Some("Incoming game".into())
+                } else if let Some(progress) = &w.ui.report_progress {
+                    Some(format!(
+                        "Reviewing game… {}/{}",
+                        progress.load(Ordering::Relaxed),
+                        w.full_game().moves().len() + 1
+                    ))
+                } else if w.ui.busy {
+                    Some("Analyzing…".into())
+                } else if let Some(full) = &w.review {
+                    Some(format!(
+                        "Reviewing {}/{}",
+                        w.game.moves().len(),
+                        full.moves().len()
+                    ))
+                } else if w.game.is_game_over() {
+                    Some(format!("Game over · {}", w.game.result()))
+                } else {
+                    None
+                }
+            }
+            Self::Library(w) => w.pending_resume.map(|_| "Confirm resume".to_owned()),
         }
     }
     fn update(&mut self, app: &mut App, id: window::Id, message: WindowMessage) -> Task<Message> {
@@ -877,7 +923,10 @@ impl App {
     }
     fn title(&self, id: window::Id) -> String {
         match self.windows.get(&id) {
-            Some(state) => format!("Ferrum Chess — {}", state.kind().title()),
+            Some(state) => match state.status_title() {
+                Some(status) => format!("Ferrum Chess — {} · {status}", state.kind().title()),
+                None => format!("Ferrum Chess — {}", state.kind().title()),
+            },
             None => "Ferrum Chess".into(),
         }
     }
@@ -2048,19 +2097,22 @@ impl App {
                                     entry.session.game.moves().len()
                                 ))
                                 .size(16),
-                                text(archive::display_date(entry.timestamp_ms))
-                                    .size(12)
-                                    .color(muted()),
+                                text(format!(
+                                    "Saved {}",
+                                    archive::display_date(entry.timestamp_ms)
+                                ))
+                                .size(12)
+                                .color(muted()),
                             ]
-                            .spacing(4)
+                            .spacing(5)
                             .width(Length::Fill),
-                            text("Resume  →").size(13)
+                            text("Resume  →").size(13).color(accent())
                         ]
                         .align_y(iced::Alignment::Center),
                     )
                     .on_press(msg(WindowMessage::RequestResume(index)))
-                    .style(button::secondary)
-                    .padding(14)
+                    .style(list_row_style)
+                    .padding([12, 16])
                     .width(Length::Fill),
                 );
             }
@@ -2078,7 +2130,7 @@ impl App {
                     button(
                         row![
                             column![
-                                text(format!("Game {}  ·  {}", i + 1, entry.result)).size(17),
+                                text(format!("Game {}  ·  {}", i + 1, entry.result)).size(16),
                                 text(format!(
                                     "{}  ·  {} plies  ·  {}",
                                     entry.mode,
@@ -2088,15 +2140,15 @@ impl App {
                                 .size(12)
                                 .color(muted()),
                             ]
-                            .spacing(4)
+                            .spacing(5)
                             .width(Length::Fill),
-                            text("Open in analysis  →").size(13)
+                            text("Open in analysis  →").size(13).color(accent())
                         ]
                         .align_y(iced::Alignment::Center),
                     )
                     .on_press(msg(WindowMessage::OpenArchived(i)))
-                    .style(button::secondary)
-                    .padding(14)
+                    .style(list_row_style)
+                    .padding([12, 16])
                     .width(Length::Fill),
                 );
             }
@@ -3062,6 +3114,29 @@ fn card_style(_theme: &Theme) -> container::Style {
         background: Some(Color::from_rgb8(33, 41, 40).into()),
         border: iced::border::rounded(8),
         ..container::Style::default()
+    }
+}
+
+/// Pressable list rows in the Library: dark card with a 1px border that
+/// brightens to the accent colour on hover, matching the panel cards.
+fn list_row_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (background, border) = match status {
+        button::Status::Hovered => (
+            Color::from_rgb8(41, 52, 49),
+            Color::from_rgb8(142, 181, 123),
+        ),
+        button::Status::Pressed => (
+            Color::from_rgb8(28, 36, 34),
+            Color::from_rgb8(142, 181, 123),
+        ),
+        button::Status::Disabled => (Color::from_rgb8(28, 34, 33), Color::from_rgb8(45, 55, 53)),
+        button::Status::Active => (Color::from_rgb8(33, 41, 40), Color::from_rgb8(52, 65, 61)),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: Color::from_rgb8(235, 238, 229),
+        border: iced::border::rounded(8).width(1).color(border),
+        ..button::Style::default()
     }
 }
 
@@ -4365,6 +4440,15 @@ mod tests {
                 .moves(),
             ["e4", "e5", "d4", "c5"]
         );
+        // The question lives only in the banner; the status line stays neutral.
+        assert_eq!(
+            analysis(&app, an).ui.notice,
+            "Incoming game from Play — waiting for your decision"
+        );
+        assert!(!analysis(&app, an)
+            .ui
+            .notice
+            .contains("Replace the Analysis board"));
         assert_eq!(analysis(&app, an).game.moves(), ["e4", "e5", "d4", "exd4"]);
         // The prompt lives in Analysis and blocks its board.
         send(&mut app, an, WindowMessage::Drag(Square::D2, Square::D3));
@@ -4981,6 +5065,100 @@ mod tests {
         let unknown = window::Id::unique();
         assert_eq!(app.title(unknown), "Ferrum Chess");
         let _ = app.layout(unknown, Size::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn titles_show_live_state_of_each_window() {
+        let mut app = App::default();
+        let sf = open(&mut app, WindowKind::Stockfish);
+        let local = open(&mut app, WindowKind::Local);
+        let an = open(&mut app, WindowKind::Analysis);
+        let lib = open(&mut app, WindowKind::Library);
+        // Stockfish window: thinking, then idle after the engine replied.
+        send(&mut app, sf, WindowMessage::Drag(Square::E2, Square::E4));
+        assert_eq!(
+            app.title(sf),
+            "Ferrum Chess — Play vs Stockfish · Thinking…"
+        );
+        let generation = play(&app, sf).ui.generation;
+        send(
+            &mut app,
+            sf,
+            WindowMessage::Engine(
+                generation,
+                Ok(Analysis {
+                    best_move: "e7e5".into(),
+                    score: "0.10".into(),
+                    depth: 4,
+                }),
+            ),
+        );
+        assert_eq!(app.title(sf), "Ferrum Chess — Play vs Stockfish");
+        // Local window: review cursor, clock and game over.
+        send(&mut app, local, WindowMessage::Drag(Square::E2, Square::E4));
+        send(&mut app, local, WindowMessage::Drag(Square::E7, Square::E5));
+        send(&mut app, local, WindowMessage::Drag(Square::G1, Square::F3));
+        send(&mut app, local, WindowMessage::Review(1));
+        assert_eq!(
+            app.title(local),
+            "Ferrum Chess — Local game · Reviewing 1/3"
+        );
+        send(&mut app, local, WindowMessage::Review(3));
+        assert_eq!(app.title(local), "Ferrum Chess — Local game");
+        send(
+            &mut app,
+            local,
+            WindowMessage::ClockPreset(ClockPreset::ThreePlusTwo),
+        );
+        send(&mut app, local, WindowMessage::ClockToggle);
+        assert_eq!(
+            app.title(local),
+            "Ferrum Chess — Local game · Clock running"
+        );
+        send(&mut app, local, WindowMessage::ClockToggle);
+        assert_eq!(app.title(local), "Ferrum Chess — Local game");
+        send(&mut app, local, WindowMessage::RequestResign);
+        send(&mut app, local, WindowMessage::ConfirmResult);
+        assert_eq!(
+            app.title(local),
+            "Ferrum Chess — Local game · Game over · 1-0"
+        );
+        // Analysis window: analyzing, incoming game prompt, review progress and review cursor.
+        send(&mut app, an, WindowMessage::Drag(Square::E2, Square::E4));
+        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Analyzing…");
+        let generation = analysis(&app, an).ui.generation;
+        send(
+            &mut app,
+            an,
+            WindowMessage::Engine(
+                generation,
+                Ok(Analysis {
+                    best_move: "e7e5".into(),
+                    score: "0.10".into(),
+                    depth: 4,
+                }),
+            ),
+        );
+        assert_eq!(app.title(an), "Ferrum Chess — Analysis");
+        send(&mut app, sf, WindowMessage::CopyToAnalysis);
+        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Incoming game");
+        send(&mut app, an, WindowMessage::CancelResult);
+        assert_eq!(app.title(an), "Ferrum Chess — Analysis");
+        analysis_mut(&mut app, an).ui.report_progress = Some(Arc::new(AtomicUsize::new(2)));
+        assert_eq!(
+            app.title(an),
+            "Ferrum Chess — Analysis · Reviewing game… 2/2"
+        );
+        analysis_mut(&mut app, an).ui.report_progress = None;
+        send(&mut app, an, WindowMessage::Review(0));
+        assert_eq!(app.title(an), "Ferrum Chess — Analysis · Reviewing 0/1");
+        send(&mut app, an, WindowMessage::Review(1));
+        // Library window: idle until a resume prompt is pending.
+        assert_eq!(app.title(lib), "Ferrum Chess — Library");
+        library_mut(&mut app, lib).pending_resume = Some(0);
+        assert_eq!(app.title(lib), "Ferrum Chess — Library · Confirm resume");
+        library_mut(&mut app, lib).pending_resume = None;
+        assert_eq!(app.title(lib), "Ferrum Chess — Library");
     }
 
     #[test]

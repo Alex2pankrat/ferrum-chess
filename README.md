@@ -2,7 +2,7 @@
 
 <img src="docs/screenshots/play-stockfish.png" alt="Ferrum Chess — Play vs Stockfish screen in the middle of a game" width="840">
 
-**Offline native chess studio in Rust.** Play against Stockfish, play two people at one board, analyse positions and review whole games with the engine, and keep a local history of finished games and saved sessions — through four clearly separated screens in one calm window. A Windows desktop app built with [iced](https://github.com/iced-rs/iced) and [cozy-chess](https://github.com/niklasf/cozy-chess).
+**Offline native chess studio in Rust.** Play against Stockfish, play two people at one board, analyse positions and review whole games with the engine, and keep a local history of finished games and saved sessions — through five clearly separated screens in one calm window. A Windows desktop app built with [iced](https://github.com/iced-rs/iced) and [cozy-chess](https://github.com/niklasf/cozy-chess).
 
 <p>
   <img src="docs/screenshots/local-game.png" alt="Local game screen during a Ruy Lopez" width="410">
@@ -10,20 +10,20 @@
 </p>
 <p>
   <img src="docs/screenshots/library-history.png" alt="Library screen: saved sessions and completed games" width="410">
-  <img src="docs/screenshots/library-settings.png" alt="Library screen: appearance and update settings" width="410">
+  <img src="docs/screenshots/settings.png" alt="Settings screen: appearance preview and update checks" width="410">
 </p>
 
-![Switching between Play vs Stockfish, Local game, Analysis and Library in the single window](docs/screenshots/screens-demo.gif)
+![Switching between Play vs Stockfish, Local game, Analysis, Library and Settings in the single window](docs/screenshots/screens-demo.gif)
 
 ## Highlights
 
-- **Four distinct screens, one window.** *Play vs Stockfish* (green, ♞), *Local game* (amber, ♟), *Analysis* (steel blue, ♛) and *Library* (violet, ▤) are chosen from the top navigation bar. Each screen has its own identity strip — badge, title, one-line purpose and a live status pill — and its side panel repeats the same accent and holds only that screen's controls. Switching is instant, and the window title shows the current screen and live state (`Thinking…`, `Reviewing 4/14`, `Game over · 1-0`, `Clock running`, …).
+- **Five distinct screens, one window.** *Play vs Stockfish* (green, ♞), *Local game* (amber, ♟), *Analysis* (steel blue, ♛), *Library* (violet, ▤) and *Settings* (rose, ⌘) are chosen from the top navigation bar. Each screen has its own identity strip — badge, title, one-line purpose and a live status pill — and each board screen repeats its accent in the side panel, which holds only that screen's controls. Switching is instant, and the window title shows the current screen and live state (`Thinking…`, `Reviewing 4/14`, `Game over · 1-0`, `Clock running`, `Checking for updates…`, …).
 - **Independent sessions.** Play vs Stockfish, Local game and Analysis each keep their own game, so moving between them never loses a game or interrupts a review. Local game also owns the only clock; Analysis owns the engine hints and game review.
 - **Play vs Stockfish.** Choose a side (before the first move) and search depth, play with click, drag or UCI text input, resign or claim a draw; promotions, checks, legal moves, the last move and engine hints are drawn on the board. Searches run in a local UCI process with a time limit and are cancelled when you leave the screen, change the position or close the window.
 - **Local two-player game.** Its own game and optional clocks (3+2, 5+3, 10+0, 15+10), agree a draw or resign with confirmation, threefold and dead-material detection, and automatic archiving when a game finishes.
 - **Analysis and game review.** **Copy game to Analysis** switches to the Analysis screen with the current Play line and asks there, in a clear Replace/Cancel prompt, before replacing existing work. Analyse a position or the whole main line, follow progress and cancel, then click a reviewed move to see the engine's suggested alternative on the board. Nothing done in Analysis changes a played game.
-- **History and saved sessions.** Finished games are archived automatically and listed with result, mode and UTC time; opening one switches to Analysis. **Save progress** stores unfinished games explicitly, and Library → History resumes them into the matching Play screen (Stockfish or Local), leaving the other screens untouched.
-- **Board, appearance and offline use.** Three board themes, two SVG piece sets (Livius, Meridian) and optional coordinates with a live preview; changes apply immediately on every screen. The only network request is an explicit **Check for updates** against GitHub Releases; the only external program is a local Stockfish binary you provide.
+- **History and saved sessions.** The Library screen lists completed games (archived automatically with result, mode and UTC time) and saved sessions; opening a game switches to Analysis, and resuming a session switches to the matching Play screen (Stockfish or Local), leaving the other screens untouched. **Save progress** stores unfinished games explicitly.
+- **Settings and offline use.** The Settings screen holds three board themes, two SVG piece sets (Livius, Meridian), optional coordinates with a live preview, and the manual update check; appearance changes are saved locally and apply immediately on every screen. The only network request is an explicit **Check for updates** against GitHub Releases; the only external program is a local Stockfish binary you provide.
 
 ## Download
 

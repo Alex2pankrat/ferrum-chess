@@ -9,7 +9,7 @@ cargo build --release
 cargo run --release
 ```
 
-`Cargo.lock` is committed, so a clean checkout resolves the same dependency graph that the 0.7.0 build was tested with; the release workflow also copies the lockfile into its artifacts.
+`Cargo.lock` is committed, so a clean checkout resolves the same dependency graph that the 0.8.0 build was tested with; the release workflow also copies the lockfile into its artifacts.
 
 Stockfish is installed separately for local builds: the application looks for `stockfish.exe` (or `stockfish` on Unix) beside its own executable, then on `PATH`. Alternatively set `FERRUM_STOCKFISH` to the executable path. For example, place `stockfish.exe` next to `target/release/ferrum-chess.exe`. Without an engine the chess features still work and engine actions report the startup error in the status line of the screen that started them.
 
@@ -28,13 +28,13 @@ cargo test --all-targets
 - The test suite runs without Stockfish. Set `FERRUM_STOCKFISH` when running tests to enable the real-engine integration tests (they skip themselves when it is unset).
 - The `--self-test` command exercises a legal Stockfish reply and PGN round-trip without opening a window; it exits nonzero on failure.
 - Unit tests compile and run a tiny fake UCI executable (`tests/fixtures/fake_uci.rs`) to test protocol handling, illegal engine output, timeouts and cancellation.
-- The UI unit tests drive the single-window state machine directly: they send messages through `App::update`, render `App::layout` at several sizes (including the compact 520×500 layout) and assert screen isolation, engine/review result routing and invalidation, the Copy-to-Analysis prompt, History resume targets, live window titles and shared preferences. Actual window creation, native close behaviour and pixel rendering are covered by manual smoke runs, not by CI.
+- The UI unit tests drive the single-window state machine directly: they send messages through `App::update`, render `App::layout` at several sizes (including the compact 520×500 layout with its two-row navigation) and assert screen isolation, engine/review result routing and invalidation, the Copy-to-Analysis prompt, History resume targets, Settings edits (applied on every screen and persisted through an explicit preferences path), live window titles including the update-check state, and shared preferences. Actual window creation, native close behaviour and pixel rendering are covered by manual smoke runs, not by CI.
 
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/ui.rs` | single-window `iced::application`, four in-app screens with persistent sessions, screen accents and identity strips, board canvas, layouts and UI tests |
+| `src/ui.rs` | single-window `iced::application`, five in-app screens (three board sessions, the History-only Library and Settings), screen accents and identity strips, board canvas, layouts and UI tests |
 | `src/game.rs` | Game history, SAN/`cozy-chess` wrapper, PGN subset reader/writer, repetition and dead-material rules |
 | `src/engine.rs` | UCI process session, engine lookup, cancellation and protocol tests |
 | `src/report.rs` | Per-move game review using the same UCI engine |
@@ -46,11 +46,11 @@ cargo test --all-targets
 
 ## Screenshots
 
-Files in `docs/screenshots/` are client-area captures of the real debug executable in its single 1200×800 window on a Windows desktop (125 % scaling, so 1500×1000 pixels). They were taken with:
+Files in `docs/screenshots/` are client-area captures of the real 0.8.0 debug executable in its single 1200×800 window on a Windows desktop (125 % scaling, so 1500×1000 pixels): Play vs Stockfish, Local game, Analysis with a finished game review, the History-only Library and Settings. They were taken with:
 
 - an isolated profile: `APPDATA` pointed at a temporary directory seeded with demo `FerrumChess/games` and `FerrumChess/sessions` records, so no personal data appears and the user's real settings are not modified;
 - `FERRUM_STOCKFISH` pointed at a small scripted UCI stand-in (not committed to the repository) that answers `go` with moves from one fixed legal line. The Play vs Stockfish and Analysis screenshots therefore show a real game driven through the real UCI adapter, but with scripted engine output rather than Stockfish's own;
-- simulated mouse clicks on the top navigation bar, board squares, tabs, the Copy game to Analysis button and report rows. `docs/screenshots/screens-demo.gif` was assembled with ffmpeg from sequential captures of switching between the four in-app screens in that one window.
+- simulated mouse clicks on the top navigation bar, board squares, tabs, the Copy game to Analysis button and report rows. `docs/screenshots/screens-demo.gif` was assembled with ffmpeg from seven sequential captures of switching between the five in-app screens in that one window. A separate QA pass also toggled *Show board coordinates* in Settings and confirmed the change appeared on the Play, Local and Analysis boards immediately, with `preferences.ini` updated in the isolated profile.
 
 ## Windows CI and releases
 

@@ -76,13 +76,20 @@ impl Preferences {
         base.map(|p| p.join("FerrumChess").join("preferences.ini"))
     }
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map_or_else(Self::default, |s| Self::parse(&s))
+        Self::path().map_or_else(Self::default, |p| Self::load_from(&p))
+    }
+    /// Read preferences from an explicit file, falling back to defaults.
+    pub fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path).map_or_else(|_| Self::default(), |s| Self::parse(&s))
     }
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or("Preferences directory is unavailable")?;
-        self.save_to(&path)
+        self.save_to_path(&path)
+    }
+    /// Persist preferences to an explicit file (used by `save` and by tests
+    /// that must not touch the real user configuration).
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        self.save_to(path)
             .map_err(|e| format!("Cannot save appearance settings: {e}"))
     }
     fn save_to(&self, path: &Path) -> std::io::Result<()> {

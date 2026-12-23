@@ -1,7 +1,7 @@
 //! Single-window iced application with expressive in-app screens.
 //!
-//! One OS window hosts four destinations — Play vs Stockfish, Local game,
-//! Analysis and Library. Each board destination owns a persistent game session;
+//! One OS window hosts five destinations — Play vs Stockfish, Local game,
+//! Analysis, Library (history) and Settings. Each board destination owns a persistent game session;
 //! transient interaction state, the notice line and the single in-flight engine
 //! task belong to the screen currently on display and are reset on navigation.
 use crate::preferences::{BoardTheme, PieceSet, Preferences};
@@ -77,20 +77,23 @@ fn window_icon() -> Option<window::Icon> {
     .ok()
 }
 
-/// The four destinations of the single application window.
+/// The five destinations of the single application window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Stockfish,
     Local,
     Analysis,
     Library,
+    Settings,
 }
 impl Screen {
-    const ALL: [Screen; 4] = [
+    #[cfg(test)]
+    const ALL: [Screen; 5] = [
         Screen::Stockfish,
         Screen::Local,
         Screen::Analysis,
         Screen::Library,
+        Screen::Settings,
     ];
     fn title(self) -> &'static str {
         match self {
@@ -98,6 +101,7 @@ impl Screen {
             Self::Local => "Local game",
             Self::Analysis => "Analysis",
             Self::Library => "Library",
+            Self::Settings => "Settings",
         }
     }
     /// Glyph from the bundled Noto Sans Symbols 2 font.
@@ -107,6 +111,7 @@ impl Screen {
             Self::Local => "♟",
             Self::Analysis => "♛",
             Self::Library => "▤",
+            Self::Settings => "⌘",
         }
     }
     /// Restrained identity colour, used for the nav entry, hero badge, status
@@ -117,6 +122,7 @@ impl Screen {
             Self::Local => Color::from_rgb8(226, 182, 98),
             Self::Analysis => Color::from_rgb8(124, 172, 205),
             Self::Library => Color::from_rgb8(178, 162, 208),
+            Self::Settings => Color::from_rgb8(226, 152, 164),
         }
     }
     fn is_play(self) -> bool {
@@ -188,12 +194,6 @@ enum PanelTab {
     Moves,
     Actions,
     Position,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LibraryTab {
-    History,
-    Settings,
 }
 
 /// An explicit copy from a Play screen waiting for confirmation in Analysis.
@@ -342,7 +342,6 @@ impl AnalysisSession {
 enum Message {
     // Screen switching.
     Navigate(Screen),
-    LibraryTab(LibraryTab),
     // Board interaction on the screen on display.
     Click(Square),
     Drag(Square, Square),
@@ -414,7 +413,7 @@ fn worker<T: Send + 'static>(
     }
 }
 
-/// The single application state: four in-app screens, one window.
+/// The single application state: five in-app screens, one window.
 struct App {
     screen: Screen,
     stockfish: PlaySession,
@@ -424,10 +423,13 @@ struct App {
     ui: BoardUi,
     pending_replace: Option<PendingCopy>,
     // Library screen.
-    library_tab: LibraryTab,
     pending_resume: Option<usize>,
     // Shared application-wide state.
     preferences: Preferences,
+    /// Test hook: when set, appearance changes are written here instead of the
+    /// real user configuration file.
+    #[cfg(test)]
+    preferences_file: Option<std::path::PathBuf>,
     settings_error: Option<String>,
     update_checking: bool,
     update_status: Option<Result<UpdateStatus, String>>,
@@ -448,9 +450,10 @@ impl Default for App {
             analysis: AnalysisSession::default(),
             ui: BoardUi::default(),
             pending_replace: None,
-            library_tab: LibraryTab::History,
             pending_resume: None,
             preferences: Preferences::load(),
+            #[cfg(test)]
+            preferences_file: None,
             settings_error: None,
             update_checking: false,
             update_status: None,
@@ -601,6 +604,20 @@ impl App {
                 }
             }
             Screen::Library => self.pending_resume.map(|_| "Confirm resume".to_owned()),
+            Screen::Settings => {
+                if self.update_checking {
+                    Some("Checking for updates…".into())
+                } else {
+                    match &self.update_status {
+                        Some(Ok(UpdateStatus::Available(version))) => {
+                            Some(format!("Update {version} available"))
+                        }
+                        Some(Ok(UpdateStatus::Current(_))) => Some("Up to date".into()),
+                        Some(Err(_)) => Some("Update check failed".into()),
+                        None => None,
+                    }
+                }
+            }
         }
     }
     fn title(&self) -> String {
@@ -633,6 +650,7 @@ impl App {
                 self.reload_library();
                 Task::none()
             }
+            Screen::Settings => Task::none(),
         }
     }
     /// Entering a Play screen: resume the engine if it is its turn, otherwise
@@ -1016,17 +1034,12 @@ impl App {
         self.pending_resume = None;
     }
     fn save_preferences(&mut self) {
+        #[cfg(test)]
+        if let Some(path) = &self.preferences_file {
+            self.settings_error = self.preferences.save_to_path(path).err();
+            return;
+        }
         self.settings_error = self.preferences.save().err();
-    }
-    fn select_library_tab(&mut self, tab: LibraryTab) {
-        if self.library_tab != tab {
-            self.library_tab = tab;
-            self.pending_resume = None;
-        }
-        if tab == LibraryTab::History {
-            self.reload_archive();
-            self.reload_sessions();
-        }
     }
     fn tick(&mut self) {
         // Clock charging and archiving happen in update() around every message,
@@ -1101,16 +1114,8 @@ impl App {
                     self.update_status = Some(Err(error));
                 }
             }
-            Message::LibraryTab(tab) => {
-                if self.in_library() {
-                    self.select_library_tab(tab);
-                }
-            }
             Message::RequestResume(index) => {
-                if self.in_library()
-                    && self.library_tab == LibraryTab::History
-                    && index < self.session_entries.len()
-                {
+                if self.in_library() && index < self.session_entries.len() {
                     self.pending_resume = Some(index);
                 }
             }
@@ -1157,7 +1162,7 @@ impl App {
                 return match self.screen {
                     Screen::Stockfish | Screen::Local => self.handle_play(other),
                     Screen::Analysis => self.handle_analysis(other),
-                    Screen::Library => Task::none(),
+                    Screen::Library | Screen::Settings => Task::none(),
                 };
             }
         }
@@ -2004,10 +2009,10 @@ impl App {
             Screen::Analysis => {
                 "Sandbox board and game review — your Play games stay untouched".into()
             }
-            Screen::Library => match self.library_tab {
-                LibraryTab::History => "Completed games and saved sessions on this device".into(),
-                LibraryTab::Settings => "Appearance and updates, applied to every screen".into(),
-            },
+            Screen::Library => "Completed games and saved sessions on this device".into(),
+            Screen::Settings => {
+                "Appearance, coordinates and update checks — applied on every screen".into()
+            }
         }
     }
     /// Text of the status pill in the hero strip.
@@ -2016,13 +2021,8 @@ impl App {
             Screen::Library => self
                 .pending_resume
                 .map(|_| "Confirm resume".to_owned())
-                .unwrap_or_else(|| {
-                    match self.library_tab {
-                        LibraryTab::History => "History",
-                        LibraryTab::Settings => "Settings",
-                    }
-                    .to_owned()
-                }),
+                .unwrap_or_else(|| "History".to_owned()),
+            Screen::Settings => self.live_status().unwrap_or_else(|| "Settings".to_owned()),
             Screen::Analysis if self.live_status().is_none() && self.analysis.report.is_some() => {
                 "Review ready".into()
             }
@@ -2033,24 +2033,13 @@ impl App {
     // ----- shared chrome: app bar, identity hero, panel pieces -----
 
     fn app_bar(&self, compact: bool) -> Element<'static, Message> {
-        let brand: Element<'static, Message> = if compact {
-            iced::widget::space().width(Length::Fill).into()
-        } else {
-            column![
-                text("FERRUM").size(19),
-                text("CHESS STUDIO").size(10).color(muted())
-            ]
-            .width(Length::Fill)
-            .into()
-        };
         let padding = if compact { [6, 8] } else { [7, 11] };
-        let mut bar = row![brand].spacing(6).align_y(iced::Alignment::Center);
-        for screen in Screen::ALL {
+        let entry = |screen: Screen| -> Element<'static, Message> {
             let active = self.screen == screen;
             let accent = screen.accent();
             let symbol_color = if active { on_accent() } else { accent };
             let label_color = if active { on_accent() } else { soft_text() };
-            let entry = button(
+            button(
                 row![
                     text(screen.symbol())
                         .font(SYMBOL_FONT)
@@ -2063,10 +2052,39 @@ impl App {
             )
             .on_press(Message::Navigate(screen))
             .style(move |theme, status| screen_button_style(theme, status, accent, active))
-            .padding(padding);
-            bar = bar.push(entry);
+            .padding(padding)
+            .into()
+        };
+        if compact {
+            // Two rows keep all five destinations legible on narrow windows.
+            column![
+                row![
+                    entry(Screen::Stockfish),
+                    entry(Screen::Local),
+                    entry(Screen::Analysis)
+                ]
+                .spacing(5),
+                row![entry(Screen::Library), entry(Screen::Settings)].spacing(5),
+            ]
+            .spacing(5)
+            .into()
+        } else {
+            row![
+                column![
+                    text("FERRUM").size(19),
+                    text("CHESS STUDIO").size(10).color(muted())
+                ]
+                .width(Length::Fill),
+                entry(Screen::Stockfish),
+                entry(Screen::Local),
+                entry(Screen::Analysis),
+                entry(Screen::Library),
+                entry(Screen::Settings),
+            ]
+            .spacing(5)
+            .align_y(iced::Alignment::Center)
+            .into()
         }
-        bar.into()
     }
 
     fn hero(&self) -> Element<'_, Message> {
@@ -2386,7 +2404,8 @@ impl App {
         let content: Element<'_, Message> = match self.screen {
             Screen::Stockfish | Screen::Local => self.play_body(size, compact),
             Screen::Analysis => self.analysis_body(size, compact),
-            Screen::Library => self.library_body(size, compact),
+            Screen::Library => self.library_history(),
+            Screen::Settings => self.settings_body(size, compact),
         };
         container(
             column![header, hero, content]
@@ -2790,38 +2809,7 @@ impl App {
         self.frame(board_area, panel, compact)
     }
 
-    // ----- Library screen (History + Settings, no board) -----
-
-    fn library_body(&self, size: Size, compact: bool) -> Element<'_, Message> {
-        let accent = Screen::Library.accent();
-        let tab = |label: &'static str, value: LibraryTab| {
-            let active = self.library_tab == value;
-            button(
-                text(label)
-                    .size(14)
-                    .color(if active { on_accent() } else { soft_text() }),
-            )
-            .on_press(Message::LibraryTab(value))
-            .style(move |theme, status| screen_button_style(theme, status, accent, active))
-            .padding([7, 14])
-        };
-        let tabs = row![
-            tab("History", LibraryTab::History),
-            tab("Settings", LibraryTab::Settings)
-        ]
-        .spacing(6);
-        let body: Element<'_, Message> = match self.library_tab {
-            LibraryTab::History => self.library_history(),
-            LibraryTab::Settings => self.library_settings(size, compact),
-        };
-        column![
-            tabs,
-            container(body).width(Length::Fill).height(Length::Fill)
-        ]
-        .spacing(12)
-        .height(Length::Fill)
-        .into()
-    }
+    // ----- Library screen (History only, no board) -----
 
     fn library_history(&self) -> Element<'_, Message> {
         let mut entries = iced::widget::Column::new()
@@ -2962,7 +2950,10 @@ impl App {
         .into()
     }
 
-    fn library_settings(&self, size: Size, compact: bool) -> Element<'_, Message> {
+    // ----- Settings screen (appearance, updates; no board) -----
+
+    fn settings_body(&self, size: Size, compact: bool) -> Element<'_, Message> {
+        let accent = Screen::Settings.accent();
         let check = button(if self.update_checking {
             "Checking…"
         } else {
@@ -3040,11 +3031,11 @@ impl App {
         let appearance = container(appearance)
             .padding(18)
             .width(Length::Fill)
-            .style(card_style);
+            .style(panel_style(accent));
         let updates = container(updates)
             .padding(18)
             .width(Length::Fill)
-            .style(card_style);
+            .style(panel_style(accent));
         let cards: Element<'_, Message> = if compact {
             column![appearance, updates].spacing(14).into()
         } else {
@@ -4065,7 +4056,6 @@ mod tests {
         assert_eq!(app.screen, Screen::Analysis);
         assert_eq!(app.analysis.game.result(), "1/2-1/2");
         assert_eq!(app.ui.notice, "Archived game loaded for analysis");
-        assert_eq!(app.library_tab, LibraryTab::History);
         // The archived game is an Analysis copy; the live Local game is still over.
         send(&mut app, Message::Undo);
         assert!(!app.analysis.game.is_game_over());
@@ -4103,11 +4093,8 @@ mod tests {
                             let _ = app.layout(size);
                         }
                     }
-                    Screen::Library => {
-                        for tab in [LibraryTab::History, LibraryTab::Settings] {
-                            app.library_tab = tab;
-                            let _ = app.layout(size);
-                        }
+                    Screen::Library | Screen::Settings => {
+                        let _ = app.layout(size);
                     }
                 }
             }
@@ -4139,22 +4126,28 @@ mod tests {
             }
             app.pending_replace = None;
             app.ui.confirmation = None;
-            // Resume prompt and update states in Library.
+            // Resume prompt on Library; Settings with update and error states.
             app.screen = Screen::Library;
-            app.library_tab = LibraryTab::History;
             app.pending_resume = Some(0);
             let _ = app.layout(size);
             app.pending_resume = None;
-            for status in [
-                None,
-                Some(Ok(UpdateStatus::Available("1.0.0".into()))),
-                Some(Ok(UpdateStatus::Current("0.7.0".into()))),
-                Some(Err("offline".into())),
-            ] {
-                app.update_status = status;
-                app.library_tab = LibraryTab::Settings;
-                let _ = app.layout(size);
+            app.screen = Screen::Settings;
+            for checking in [false, true] {
+                app.update_checking = checking;
+                for status in [
+                    None,
+                    Some(Ok(UpdateStatus::Available("0.8.0".into()))),
+                    Some(Ok(UpdateStatus::Current("0.8.0".into()))),
+                    Some(Err("offline".into())),
+                ] {
+                    app.update_status = status;
+                    let _ = app.layout(size);
+                }
             }
+            app.update_checking = false;
+            app.settings_error = Some("Cannot save appearance settings".into());
+            let _ = app.layout(size);
+            app.settings_error = None;
         }
         app.update_status = None;
     }
@@ -4401,8 +4394,9 @@ mod tests {
         assert!(app.pending_replace.is_none());
         assert_eq!(app.ui.confirmation, None);
         assert_eq!(app.analysis.game.moves(), ["d4"]);
-        // History loads its lists when Library is entered.
-        assert_eq!(app.library_tab, LibraryTab::History);
+        // Library is History only and loads its lists when entered.
+        assert_eq!(app.title(), "Ferrum Chess — Library");
+        assert_eq!(app.pill_text(), "History");
         assert_eq!(app.stockfish.game.moves(), ["e4"]);
         // Back to Stockfish: session intact, engine reply restarted.
         show(&mut app, Screen::Stockfish);
@@ -4481,11 +4475,15 @@ mod tests {
         app.analysis.game.play_uci("g1f3").unwrap();
         show(&mut app, Screen::Library);
         assert_eq!(app.session_entries.len(), 1);
-        // Only the History tab accepts resume requests.
-        send(&mut app, Message::LibraryTab(LibraryTab::Settings));
+        // Only the Library screen (History) accepts resume requests.
+        show(&mut app, Screen::Settings);
         send(&mut app, Message::RequestResume(0));
         assert_eq!(app.pending_resume, None);
-        send(&mut app, Message::LibraryTab(LibraryTab::History));
+        send(&mut app, Message::ConfirmResume);
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.local.game.moves(), ["e4", "e5"]);
+        show(&mut app, Screen::Library);
+        assert_eq!(app.session_entries.len(), 1);
         send(&mut app, Message::RequestResume(0));
         assert_eq!(app.pending_resume, Some(0));
         send(&mut app, Message::ConfirmResume);
@@ -4800,17 +4798,16 @@ mod tests {
     }
 
     #[test]
-    fn library_tabs_and_settings_are_separate_from_board_screens() {
+    fn library_is_history_only_and_settings_is_a_separate_screen() {
         let mut app = App::default();
         app.stockfish.game.play_uci("e2e4").unwrap();
         let before = app.stockfish.game.fen();
         show(&mut app, Screen::Library);
-        assert_eq!(app.library_tab, LibraryTab::History);
-        send(&mut app, Message::LibraryTab(LibraryTab::Settings));
-        assert_eq!(app.library_tab, LibraryTab::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Library");
+        assert_eq!(app.pill_text(), "History");
         for size in [
-            Size::new(560.0, 480.0),
-            Size::new(1000.0, 760.0),
+            Size::new(520.0, 500.0),
+            Size::new(1200.0, 800.0),
             Size::new(1920.0, 1080.0),
         ] {
             let _ = app.layout(size);
@@ -4824,9 +4821,155 @@ mod tests {
         assert_eq!(app.screen, Screen::Library);
         assert_eq!(app.stockfish.game.fen(), before);
         assert!(app.analysis.game.moves().is_empty());
-        send(&mut app, Message::LibraryTab(LibraryTab::History));
-        assert_eq!(app.library_tab, LibraryTab::History);
-        let _ = app.layout(Size::new(1000.0, 760.0));
+        // Settings is its own top-level destination, not a Library tab.
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        assert_eq!(
+            app.screen_purpose(),
+            "Appearance, coordinates and update checks — applied on every screen"
+        );
+        for size in [
+            Size::new(520.0, 500.0),
+            Size::new(1200.0, 800.0),
+            Size::new(1920.0, 1080.0),
+        ] {
+            let _ = app.layout(size);
+        }
+        send(&mut app, Message::RequestResume(0));
+        send(&mut app, Message::OpenArchived(0));
+        send(&mut app, Message::ConfirmResume);
+        send(&mut app, Message::Drag(Square::D2, Square::D4));
+        send(&mut app, Message::CopyToAnalysis);
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.pending_resume, None);
+        assert_eq!(app.stockfish.game.fen(), before);
+        assert!(app.analysis.game.moves().is_empty());
+    }
+
+    #[test]
+    fn settings_screen_edits_preferences_globally_and_persists() {
+        let mut app = App::default();
+        let dir = temp_dir("prefs");
+        let file = dir.join("FerrumChess").join("preferences.ini");
+        app.preferences_file = Some(file.clone());
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        assert_eq!(app.pill_text(), "Settings");
+        send(&mut app, Message::BoardTheme(BoardTheme::Walnut));
+        send(&mut app, Message::PieceSet(PieceSet::Meridian));
+        send(&mut app, Message::Coordinates(false));
+        assert!(app.settings_error.is_none());
+        assert_eq!(
+            app.preferences,
+            Preferences {
+                board: BoardTheme::Walnut,
+                pieces: PieceSet::Meridian,
+                coordinates: false,
+            }
+        );
+        // The change is persisted and reads back from disk.
+        assert_eq!(Preferences::load_from(&file), app.preferences);
+        // It applies immediately on every board screen.
+        for screen in [Screen::Stockfish, Screen::Local, Screen::Analysis] {
+            show(&mut app, screen);
+            let b = board(&app);
+            assert_eq!(b.board_theme, BoardTheme::Walnut);
+            assert_eq!(b.pieces, PieceSet::Meridian);
+            assert!(!b.coordinates);
+            let _ = app.layout(Size::new(1200.0, 800.0));
+            let _ = app.layout(Size::new(520.0, 500.0));
+        }
+        // Appearance changes never touch the sessions.
+        assert!(app.stockfish.game.moves().is_empty());
+        assert!(app.local.game.moves().is_empty());
+        assert!(app.analysis.game.moves().is_empty());
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.preferences.board, BoardTheme::Walnut);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_title_reflects_update_check_state() {
+        let mut app = App::default();
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        assert_eq!(app.pill_text(), "Settings");
+        app.update_checking = true;
+        assert_eq!(
+            app.title(),
+            "Ferrum Chess — Settings · Checking for updates…"
+        );
+        assert_eq!(app.pill_text(), "Checking for updates…");
+        app.update_checking = false;
+        send(
+            &mut app,
+            Message::UpdateChecked(Ok(UpdateStatus::Available("0.8.0".into()))),
+        );
+        assert_eq!(
+            app.title(),
+            "Ferrum Chess — Settings · Update 0.8.0 available"
+        );
+        assert_eq!(app.pill_text(), "Update 0.8.0 available");
+        let _ = app.layout(Size::new(1200.0, 800.0));
+        send(
+            &mut app,
+            Message::UpdateChecked(Ok(UpdateStatus::Current("0.8.0".into()))),
+        );
+        assert_eq!(app.title(), "Ferrum Chess — Settings · Up to date");
+        send(&mut app, Message::UpdateChecked(Err("offline".into())));
+        assert_eq!(app.title(), "Ferrum Chess — Settings · Update check failed");
+        assert_eq!(app.pill_text(), "Update check failed");
+        let _ = app.layout(Size::new(1200.0, 800.0));
+        // The update state does not leak into the title or pill of other screens.
+        show(&mut app, Screen::Library);
+        assert_eq!(app.title(), "Ferrum Chess — Library");
+        assert_eq!(app.pill_text(), "History");
+        show(&mut app, Screen::Stockfish);
+        assert_eq!(app.title(), "Ferrum Chess — Play vs Stockfish");
+        assert_eq!(app.pill_text(), "Ready");
+    }
+
+    #[test]
+    fn five_screen_navigation_preserves_sessions_and_pauses_clock() {
+        let mut app = App::default();
+        app.stockfish.game.play_uci("e2e4").unwrap();
+        show(&mut app, Screen::Local);
+        app.local.game.play_uci("d2d4").unwrap();
+        send(&mut app, Message::ClockPreset(ClockPreset::ThreePlusTwo));
+        send(&mut app, Message::ClockToggle);
+        assert_eq!(app.local.clock.running_side(), Some(Side::Black));
+        show(&mut app, Screen::Analysis);
+        app.analysis.game.play_uci("g1f3").unwrap();
+        // Walk through every destination; the sessions stay exactly as they were.
+        for screen in [
+            Screen::Library,
+            Screen::Settings,
+            Screen::Stockfish,
+            Screen::Library,
+            Screen::Analysis,
+            Screen::Settings,
+            Screen::Stockfish,
+            Screen::Local,
+        ] {
+            show(&mut app, screen);
+            assert!(app
+                .title()
+                .starts_with(&format!("Ferrum Chess — {}", screen.title())));
+            if screen != Screen::Stockfish {
+                assert!(!app.ui.busy, "leaving Stockfish cancels its search");
+            }
+            if screen != Screen::Local {
+                assert_eq!(app.local.clock.running_side(), None);
+            }
+            assert_eq!(app.stockfish.game.moves(), ["e4"]);
+            assert_eq!(app.local.game.moves(), ["d4"]);
+            assert_eq!(app.analysis.game.moves(), ["Nf3"]);
+        }
+        // Entering Local again keeps the clock paused until the user starts it.
+        assert_eq!(app.screen, Screen::Local);
+        assert!(app.local.clock.enabled());
+        assert_eq!(app.local.clock.running_side(), None);
     }
 
     #[test]
@@ -4847,6 +4990,11 @@ mod tests {
         }
         show(&mut app, Screen::Library);
         let _ = app.layout(Size::new(1000.0, 760.0));
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        for size in [Size::new(520.0, 500.0), Size::new(1200.0, 800.0)] {
+            let _ = app.layout(size);
+        }
         show(&mut app, Screen::Stockfish);
         assert_eq!(board(&app).board_theme, BoardTheme::Slate);
     }
@@ -4862,6 +5010,9 @@ mod tests {
         assert_eq!(app.title(), "Ferrum Chess — Analysis");
         show(&mut app, Screen::Library);
         assert_eq!(app.title(), "Ferrum Chess — Library");
+        show(&mut app, Screen::Settings);
+        assert_eq!(app.title(), "Ferrum Chess — Settings");
+        assert_eq!(Screen::ALL.len(), 5);
         for screen in Screen::ALL {
             assert!(!screen.symbol().is_empty());
             assert!(!screen.title().is_empty());
@@ -4945,6 +5096,6 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(accents.len(), 4);
+        assert_eq!(accents.len(), 5);
     }
 }

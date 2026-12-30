@@ -1,0 +1,90 @@
+# Refreshes the README screenshots and the screen-switching GIF from the real
+# application and commits them back to main when they changed.
+#
+# The workflow cannot trigger itself: pushes made with the workflow token do
+# not start new workflow runs, the commit message carries [skip ci], and
+# docs/screenshots/** is deliberately not one of the push paths below.
+name: Refresh screenshots
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/screenshots.yml'
+      - 'assets/**'
+      - 'src/preferences.rs'
+      - 'src/ui.rs'
+      - 'tools/capture-screenshots.ps1'
+      - 'tools/uci-demo-stub.rs'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    name: Capture and commit screenshots
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          # Full history so the commit-back step can rebase onto a main that
+          # moved while the capture was running.
+          fetch-depth: 0
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the debug executable
+        run: cargo build
+
+      - name: Make sure ffmpeg is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'ffmpeg installation failed' }
+            $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { throw 'ffmpeg is still not on PATH after installation' }
+          }
+          ffmpeg -version | Select-Object -First 1
+
+      - name: Capture screenshots and demo GIF
+        run: powershell -ExecutionPolicy Bypass -File tools/capture-screenshots.ps1
+
+      - name: Upload screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots
+          if-no-files-found: warn
+
+      - name: Commit refreshed screenshots to main
+        # A manual run started from another branch only uploads the artifact.
+        if: success() && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- docs/screenshots
+          if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
+          git diff --cached --quiet -- docs/screenshots
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Screenshots are unchanged; nothing to commit.'
+            exit 0
+          }
+          git commit -m "chore(screenshots): refresh from CI [skip ci]"
+          if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
+          git rebase origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'git rebase onto origin/main failed' }
+          git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
